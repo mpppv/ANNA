@@ -1,0 +1,91 @@
+`timescale 1ns / 1ps
+module bert_array (
+  input wire clk_i, input wire rst_ni,
+  input wire fill_i, input wire fill_b_i, input wire fill_page_i,
+  input wire [5:0] fill_row_i, input wire [3:0] fill_word_i, input wire [35:0] data_i,
+  input wire start_i, input wire page_i, input wire clear_i, input wire [4:0] words_i,
+  input wire [3:0] last_rm_i, input wire [3:0] last_cn_i, output wire busy_o,
+  input wire result_read_i, input wire [5:0] result_row_i, input wire [5:0] result_col_i,
+  output wire [31:0] result_o
+);
+  reg issue_q;
+  reg [3:0] rm_q, cn_q, word_q;
+  reg [3:0] valid_q, first_q, last_q;
+  reg [7:0] tag_q [0:3];
+  wire final_word = {1'b0, word_q} + 5'd1 == words_i;
+  wire [35:0] a_word [0:3];
+  wire [35:0] b_word [0:3];
+  wire [31:0] result [0:15];
+  reg [3:0] result_bank_q;
+  assign busy_o = issue_q || |valid_q;
+  assign result_o = result[result_bank_q];
+  genvar bank, row, col;
+  generate
+    for (bank = 0; bank < 4; bank = bank + 1) begin : gen_panel_bank
+      (* ram_style = "block" *) reg [35:0] a_mem [0:511];
+      (* ram_style = "block" *) reg [35:0] b_mem [0:511];
+      reg [35:0] a_q, b_q;
+      wire [8:0] wa = {fill_page_i, fill_row_i[5:2], fill_word_i};
+      always @(posedge clk_i) begin
+        if (fill_i && fill_row_i[1:0] == bank) begin
+          if (fill_b_i) b_mem[wa] <= data_i;
+          else a_mem[wa] <= data_i;
+        end
+        a_q <= a_mem[{page_i, rm_q, word_q}];
+        b_q <= b_mem[{page_i, cn_q, word_q}];
+      end
+      assign a_word[bank] = a_q;
+      assign b_word[bank] = b_q;
+    end
+    for (row = 0; row < 4; row = row + 1) begin : gen_pe_row
+      for (col = 0; col < 4; col = col + 1) begin : gen_pe_col
+        bert_pe u_pe (
+          .clk_i(clk_i), .a_i(a_word[row]), .b_i(b_word[col]),
+          .prior_addr_i(tag_q[2]), .write_addr_i(tag_q[3]), .valid_i(valid_q[3]),
+          .first_i(first_q[3]), .last_i(last_q[3]), .clear_i(clear_i),
+          .result_addr_i({result_row_i[5:2], result_col_i[5:2]}),
+          .result_read_i(result_read_i), .result_o(result[row*4+col])
+        );
+      end
+    end
+  endgenerate
+  always @(posedge clk_i) begin
+    result_bank_q <= {result_row_i[1:0], result_col_i[1:0]};
+    tag_q[0] <= {rm_q, cn_q};
+    tag_q[1] <= tag_q[0];
+    tag_q[2] <= tag_q[1];
+    tag_q[3] <= tag_q[2];
+  end
+  always @(posedge clk_i or negedge rst_ni) begin
+    if (!rst_ni) begin
+      issue_q <= 0;
+      valid_q <= 0;
+      first_q <= 0;
+      last_q <= 0;
+      word_q <= 0;
+      rm_q <= 0;
+      cn_q <= 0;
+    end else begin
+      valid_q <= {valid_q[2:0], issue_q};
+      first_q <= {first_q[2:0], word_q == 0};
+      last_q <= {last_q[2:0], final_word};
+      if (start_i) begin
+        issue_q <= 1;
+        word_q <= 0;
+        rm_q <= 0;
+        cn_q <= 0;
+      end else if (issue_q) begin
+        word_q <= word_q + 1'b1;
+        if (final_word) begin
+          word_q <= 0;
+          cn_q <= cn_q + 1'b1;
+          if (cn_q == last_cn_i) begin
+            cn_q <= 0;
+            rm_q <= rm_q + 1'b1;
+            if (rm_q == last_rm_i) issue_q <= 0;
+          end
+        end
+      end
+    end
+  end
+endmodule
