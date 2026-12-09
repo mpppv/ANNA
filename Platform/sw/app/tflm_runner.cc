@@ -113,6 +113,7 @@
 
 #include "model_data.h"
 #include "bert_accel.h"
+#include "bert_ops.h"
 #include "model_io.h"
 #include "perf.h"
 #include "platform_config.h"
@@ -189,6 +190,7 @@ void tflm_run_inference(void) {
 
     printf("Running inference...\n");
     bert::ResetMetrics();
+    bert::ResetOpMetrics();
     uint64_t start_cycles = perf_get_mcycle64();
     TfLiteStatus status = interpreter.Invoke();
     uint64_t cycles = perf_get_mcycle64() - start_cycles;
@@ -207,6 +209,7 @@ void tflm_run_inference(void) {
         
     model_io_verify_output(output, sample_index);
     bert::PrintMetrics();
+    bert::PrintOpMetrics();
     print_duration(cycles);
   }
 
