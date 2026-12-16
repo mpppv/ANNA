@@ -9,6 +9,6 @@ OUT=../../build/tools
 mkdir -p "$OUT"
 g++ -O2 -std=c++14 -fpermissive -w -I../project -I$SRC -I$SRC/third_party/gemmlowp \
     -I$SRC/third_party/flatbuffers/include -I$SRC/third_party/ruy \
-    test_ops.cc ../project/bert_ops.cc $SRC/tensorflow/lite/kernels/internal/quantization_util.cc \
+    test_ops.cc ../project/bert_ops.cc ../project/bert_plan.cc $SRC/tensorflow/lite/kernels/internal/quantization_util.cc \
     -o "$OUT/test_ops"
 "$OUT/test_ops" "${1:-5000}"

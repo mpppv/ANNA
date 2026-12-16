@@ -208,8 +208,10 @@ void tflm_run_inference(void) {
     printf("Output bytes: %u\n", (unsigned)output->bytes);
         
     model_io_verify_output(output, sample_index);
+#ifdef BERT_PRINT_METRICS
     bert::PrintMetrics();
     bert::PrintOpMetrics();
+#endif
     print_duration(cycles);
   }
 

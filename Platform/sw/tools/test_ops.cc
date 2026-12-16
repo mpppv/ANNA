@@ -15,6 +15,13 @@
 
 using namespace tflite;
 
+// The plan (bert_plan.cc) is inert on the host: no NPU.
+namespace bert {
+bool Enabled() { return false; }
+void Matrix(const tflite::FullyConnectedParams&, int, int, int, const int8_t*,
+            const int8_t*, const int32_t*, int8_t*, int) {}
+}  // namespace bert
+
 static uint64_t rng_state = 88172645463325252ull;
 static uint32_t Rand() {
   rng_state ^= rng_state << 13; rng_state ^= rng_state >> 7; rng_state ^= rng_state << 17;
@@ -92,6 +99,19 @@ static void TestBinary(int op, int iterations) {
     Shapes(Range(0, 11), rows, cols, &s1, &s2, &so);
     std::vector<int8_t> a(s1.FlatSize()), b(s2.FlatSize()), fast(so.FlatSize(), 77), ref(so.FlatSize(), 78);
     Fill(a, Range(0, 2)); Fill(b, Range(0, 2));
+    // Repeated rows (and repeated per-row scalars) exercise the row reuse paths.
+    if (Rand() % 2 == 0) {
+      const int out_rows = so.FlatSize() / cols;
+      for (auto* v : {&a, &b}) {
+        if (int(v->size()) == out_rows * cols && cols > 1) {
+          for (int r = 1; r < out_rows; ++r) {
+            if (Rand() % 2) memcpy(v->data() + r * cols, v->data() + Range(0, r - 1) * cols, cols);
+          }
+        } else if (int(v->size()) == out_rows) {
+          for (int r = 1; r < out_rows; ++r) if (Rand() % 2) (*v)[r] = (*v)[Range(0, r - 1)];
+        }
+      }
+    }
     ArithmeticParams p = {};
     p.input1_offset = Range(-127, 128); p.input2_offset = Range(-127, 128);
     p.output_offset = Range(-128, 127);

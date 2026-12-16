@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
+#include "bert_ops.h"
 
 namespace tflite {
 namespace {
@@ -258,6 +259,13 @@ TfLiteStatus TransposeRowsColumns(const TfLiteEvalTensor& tensor_in,
     TransposeRowsColumnsImpl<float>(tensor_in, tensor_out);
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt8) {
+    const RuntimeShape shape = tflite::micro::GetTensorShape(&tensor_in);
+    if (shape.DimensionsCount() >= 2) {
+      bert::TransposeLastTwo(shape,
+                             tflite::micro::GetTensorData<int8_t>(&tensor_in),
+                             tflite::micro::GetTensorData<int8_t>(tensor_out));
+      return kTfLiteOk;
+    }
     TransposeRowsColumnsImpl<int8_t>(tensor_in, tensor_out);
     return kTfLiteOk;
   } else if (tensor_in.type == kTfLiteInt16) {

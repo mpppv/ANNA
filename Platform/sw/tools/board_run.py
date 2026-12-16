@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Non-interactive board run: program the FPGA, upload the firmware over JTAG,
+run the TFLM menu entry and print everything the board says.
+
+    python3 sw/tools/board_run.py [build/sw/main.bin] [build/out.bit]
+
+Run from Platform/. The serial port is opened before the FPGA is programmed so
+the bootloader's SYNC is not missed (no reset button needed).
+"""
+import os
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+
+import serial
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+PLATFORM = os.path.abspath(os.path.join(HERE, "..", ".."))
+sys.path.insert(0, os.path.join(PLATFORM, "sw"))
+import upload  # noqa: E402  (the platform's own uploader)
+
+RUN_TIMEOUT_S = 900
+
+
+def pump(ser, captured, until, timeout):
+    """Echo serial output until `until` shows up in what was captured since `captured` started."""
+    deadline = time.time() + timeout
+    text = captured
+    while until not in text:
+        if time.time() > deadline:
+            raise TimeoutError(f"timed out waiting for {until!r}")
+        if ser.in_waiting:
+            chunk = ser.read(ser.in_waiting).decode("utf-8", "replace")
+            sys.stdout.write(chunk)
+            sys.stdout.flush()
+            text += chunk
+        else:
+            time.sleep(0.01)
+    return text
+
+
+def main():
+    bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(PLATFORM, "build/sw/main.bin")
+    bit_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(PLATFORM, "build/out.bit")
+    port = upload.find_port()
+    if not port:
+        sys.exit(">> [ERROR] No USB serial port found.")
+    # Digilent boards expose JTAG on the first FTDI channel and the UART on the second.
+    if port.endswith("USB0") and os.path.exists("/dev/ttyUSB1"):
+        port = "/dev/ttyUSB1"
+
+    with serial.Serial(port, 115200, timeout=0.1) as ser:
+        ser.reset_input_buffer()
+        print(f">> Listening on {port}; programming {bit_path} ...", flush=True)
+        subprocess.run(["killall", "-9", "vivado", "hw_server"], stderr=subprocess.DEVNULL)
+        result = subprocess.run(
+            ["vivado", "-mode", "batch", "-source", os.path.join(PLATFORM, "hw/program.tcl"),
+             "-notrace", "-nolog", "-nojournal", "-tclargs", bit_path],
+            cwd=os.path.join(PLATFORM, "build"), capture_output=True, text=True)
+        if result.returncode != 0:
+            print(result.stdout[-3000:])
+            sys.exit(">> [ERROR] FPGA programming failed.")
+        pump(ser, "", "SYNC", 30)
+        print("\n>> Bootloader is up; uploading firmware ...", flush=True)
+
+        upload.start_vivado_server()
+        start = time.time()
+        if not upload.do_upload(bin_path):
+            sys.exit(">> [ERROR] Upload failed.")
+        print(f">> Upload took {time.time() - start:.0f} s", flush=True)
+
+        ser.write(upload.BOOT_DONE)
+        ser.flush()
+        pump(ser, "", "main> ", 60)
+        ser.write(b"t")
+        ser.flush()
+        start = time.time()
+        text = pump(ser, "", "Total for", RUN_TIMEOUT_S)
+        pump(ser, text[text.index("Total for"):], "ms", 30)
+        time.sleep(0.5)
+        if ser.in_waiting:
+            sys.stdout.write(ser.read(ser.in_waiting).decode("utf-8", "replace"))
+        print(f"\n>> Board run finished ({time.time() - start:.0f} s wall clock for the 't' entry).")
+    subprocess.run(["killall", "vivado", "hw_server"], stderr=subprocess.DEVNULL)
+
+
+if __name__ == "__main__":
+    main()

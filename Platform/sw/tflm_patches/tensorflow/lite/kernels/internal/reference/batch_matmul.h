@@ -17,6 +17,7 @@ limitations under the License.
 
 
 #include "bert_accel.h"
+#include "bert_plan.h"
 #include <algorithm>
 #include <cstdint>
 
@@ -239,6 +240,8 @@ inline void BatchMatMul(const FullyConnectedParams& params,
   const bool accelerated = sizeof(T) == 1 && sizeof(AccumT) == 4 &&
                            accum_depth > 0 && accum_depth <= 65535 && bert::Enabled();
   if (accelerated) bert::RecordBmm();
+  const int plan_mode =
+      accelerated ? bert::PlanBatchMatMul(rhs_cols, lhs_rows, accum_depth) : 0;
   for (int b0 = 0; b0 < batch_dim0; ++b0) {
     const T* lhs_ptr0 = lhs_data + (b0 * lhs_ext0);
     const T* rhs_ptr0 = rhs_data + (b0 * rhs_ext0);
@@ -253,10 +256,17 @@ inline void BatchMatMul(const FullyConnectedParams& params,
                          lhs_rows * rhs_cols;
 
         if (accelerated) {
+          if (plan_mode == 1) continue;
+          if (plan_mode == 2) {
+            bert::PlanUniformMatMul(params, rhs_cols, lhs_rows, accum_depth,
+                                    reinterpret_cast<const int8_t*>(lhs_ptr2),
+                                    reinterpret_cast<int8_t*>(out_ptr));
+            continue;
+          }
           bert::Matrix(params, rhs_cols, lhs_rows, accum_depth,
                        reinterpret_cast<const int8_t*>(rhs_ptr2),
                        reinterpret_cast<const int8_t*>(lhs_ptr2), nullptr,
-                       reinterpret_cast<int8_t*>(out_ptr));
+                       reinterpret_cast<int8_t*>(out_ptr), lhs_rows);
           continue;
         }
         for (int j = 0; j < rhs_cols; ++j) {

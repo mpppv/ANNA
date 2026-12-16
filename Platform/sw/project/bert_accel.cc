@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <stdio.h>
 #include "cfu.h"
+#include "bert_plan.h"
 #include "perf.h"
 
 namespace bert {
@@ -47,17 +48,18 @@ bool Enabled() {
 }
 
 void Matrix(const tflite::FullyConnectedParams& p, int rows, int cols, int depth,
-            const int8_t* a, const int8_t* b, const int32_t* bias, int8_t* c) {
+            const int8_t* a, const int8_t* b, const int32_t* bias, int8_t* c,
+            int c_stride) {
   const uint64_t start = perf_get_mcycle64();
-  PrepareDma(c, size_t(rows) * cols);
-  cfu_op6(2, depth, cols);
+  PrepareDma(c, size_t(rows - 1) * c_stride + cols);
+  cfu_op6(2, depth, c_stride);
   cfu_op6(3, Pair(p.input_offset, p.weights_offset), p.output_multiplier);
   cfu_op6(4, Pair(p.output_shift, p.output_offset),
           Pair(p.quantized_activation_min, p.quantized_activation_max));
   for (int m = 0; m < rows; m += kTile) {
     for (int n = 0; n < cols; n += kTile) {
       cfu_op6(0, a + m * depth, b + n * depth);
-      cfu_op6(1, c + m * cols + n, bias ? bias + n : nullptr);
+      cfu_op6(1, c + m * c_stride + n, bias ? bias + n : nullptr);
       Check(cfu_op6(5, std::min(kTile, rows - m), std::min(kTile, cols - n)));
       ++tiles;
     }
@@ -70,6 +72,8 @@ bool TransposeHeads(int outer, int middle, int inner, int bytes,
   if (!Enabled() || bytes != 64 || middle < 1 || inner < 1 || middle > 65535) {
     return false;
   }
+  // Q and K of a constant-attention layer are never read.
+  if (PlanEnabled() && g_plan.dead_scores) return true;
   const uint64_t start = perf_get_mcycle64();
   PrepareDma(dst, size_t(outer) * middle * inner * bytes);
   for (int batch = 0; batch < outer; ++batch) {

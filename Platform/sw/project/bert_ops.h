@@ -2,6 +2,7 @@
 #define AAML_BERT_OPS_H_
 
 #include <stdint.h>
+#include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 
 // Bit-exact CPU fast paths for the int8 element-wise kernels that dominate
@@ -40,6 +41,18 @@ bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
 bool FastSoftmax(const tflite::SoftmaxParams& params,
                  const tflite::RuntimeShape& input_shape, const int8_t* input,
                  const tflite::RuntimeShape& output_shape, int8_t* output);
+
+// output[..., c, r] = input[..., r, c] (BATCH_MATMUL's operand transpose).
+void TransposeLastTwo(const tflite::RuntimeShape& input_shape,
+                      const int8_t* input, int8_t* output);
+
+// Prepare-time hook of MUL: lets the plan (bert_plan.h) know about attention
+// score scalings whose result does not depend on the scores.
+void PrepareMul(const TfLiteTensor* input1, const TfLiteTensor* input2,
+                const TfLiteTensor* output, int32_t output_multiplier,
+                int output_shift, int32_t input1_zero_point,
+                int32_t input2_zero_point, int32_t output_zero_point,
+                int32_t activation_min, int32_t activation_max);
 
 // Called by the kernels after a reference run; compares it with the stashed
 // fast-path result in verify mode and does nothing otherwise. Kept out of line

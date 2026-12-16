@@ -69,6 +69,10 @@ TfLiteStatus CalculateOpDataMul(TfLiteContext* context, TfLiteNode* node,
     data->input1_zero_point = input1->params.zero_point;
     data->input2_zero_point = input2->params.zero_point;
     data->output_zero_point = output->params.zero_point;
+    bert::PrepareMul(input1, input2, output, data->output_multiplier,
+                     data->output_shift, data->input1_zero_point,
+                     data->input2_zero_point, data->output_zero_point,
+                     data->output_activation_min, data->output_activation_max);
   } else if (output->type == kTfLiteInt32) {
     CalculateActivationRange(params->activation, &data->output_activation_min,
                              &data->output_activation_max);

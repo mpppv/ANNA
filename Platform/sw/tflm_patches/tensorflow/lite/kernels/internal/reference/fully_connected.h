@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include "bert_accel.h"
+#include "bert_plan.h"
 
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tensorflow/lite/kernels/internal/common.h"
@@ -36,8 +37,8 @@ inline bool BertFullyConnected(const FullyConnectedParams& params,
   const int depth = weights.Dims(weights.DimensionsCount() - 1);
   if (depth < 1 || depth > 65535 || output.Dims(last) < 1) return false;
   bert::RecordFc();
-  bert::Matrix(params, FlatSizeSkipDim(output, last), output.Dims(last), depth,
-               x, w, bias, y);
+  bert::PlanFullyConnected(params, FlatSizeSkipDim(output, last),
+                           output.Dims(last), depth, x, w, bias, y);
   return true;
 }
 

@@ -3,10 +3,13 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bert_plan.h"
+#include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/cppmath.h"
 #include "tensorflow/lite/kernels/internal/max.h"
 #include "tensorflow/lite/kernels/internal/min.h"
+#include "tensorflow/lite/kernels/kernel_util.h"
 
 namespace bert {
 namespace {
@@ -37,6 +40,9 @@ bool Done(const char* name, const int8_t* output, int size) {
   return true;
 #endif
 }
+
+// Word access to int8 tensor data.
+typedef uint32_t __attribute__((may_alias)) AliasedWord;
 
 // How one input walks through an output viewed as rows x cols.
 struct Operand {
@@ -70,6 +76,38 @@ bool Classify(const tflite::RuntimeShape& shape, const int8_t* data, int rows,
   return true;
 }
 
+// An attention score op in a constant-attention layer (see bert_plan.h). The
+// score tensor itself is never written: every one of its rows equals
+// g_plan.row, which this advances through the op.
+template <typename Op>
+bool ScoreRow(const Operand& a, const Operand& b, int cols, Op op) {
+  Plan& plan = g_plan;
+  const bool a_is_scores = a.full(cols);
+  if (a_is_scores == b.full(cols)) PlanFatal("unexpected attention score op");
+  const Operand& other = a_is_scores ? b : a;
+  if (other.row_step != 0) PlanFatal("unexpected attention score operand");
+  if (!plan.row_valid) {
+    // The score scale. Its input (Q.K^T) was skipped, which is only sound
+    // because the op yields the same value for every possible input.
+    if (!other.scalar()) PlanFatal("score scale is not a scalar op");
+    const int8_t scale = *other.data;
+    const int8_t value = a_is_scores ? op(0, scale) : op(scale, 0);
+    for (int v = -128; v < 128; ++v) {
+      const int8_t probe =
+          a_is_scores ? op(int8_t(v), scale) : op(scale, int8_t(v));
+      if (probe != value) PlanFatal("score scale is not constant");
+    }
+    for (int j = 0; j < cols; ++j) plan.row[j] = value;
+    plan.row_valid = true;
+    return true;
+  }
+  for (int j = 0; j < cols; ++j) {
+    const int8_t o = other.data[j * other.col_step];
+    plan.row[j] = a_is_scores ? op(plan.row[j], o) : op(o, plan.row[j]);
+  }
+  return true;
+}
+
 // Applies op(x, y) -> int8 over two broadcast inputs. `op` must be a pure
 // function of its two int8 arguments.
 template <typename Op>
@@ -87,8 +125,14 @@ bool Binary(const char* name, const tflite::RuntimeShape& shape1,
       !Classify(shape2, input2, rows, cols, &b)) {
     return false;
   }
+  if (g_plan.dead_scores && PlanIsScores(output_shape)) {
+    return ScoreRow(a, b, cols, op);
+  }
+  // In the tail only the first token row is still needed.
+  const int active_rows = PlanRows(rows);
+  const int active = active_rows * cols;
   // A scalar operand turns the op into a 256-entry lookup of the other one.
-  if (total >= 512 && (a.scalar() != b.scalar()) &&
+  if (active >= 512 && (a.scalar() != b.scalar()) &&
       (a.scalar() ? b.full(cols) : a.full(cols))) {
     int8_t lut[256];
     if (b.scalar()) {
@@ -99,15 +143,15 @@ bool Binary(const char* name, const tflite::RuntimeShape& shape1,
     const uint8_t* in =
         reinterpret_cast<const uint8_t*>(b.scalar() ? input1 : input2);
 #pragma GCC unroll 4
-    for (int i = 0; i < total; ++i) output[i] = lut[in[i]];
-    return Done(name, output, total);
+    for (int i = 0; i < active; ++i) output[i] = lut[in[i]];
+    return Done(name, output, active);
   }
   // A per-column vector with only a few distinct values (an attention mask)
   // against a full tensor: one 256-entry lookup per distinct value.
   const bool a_col_vector = a.row_step == 0 && a.col_step == 1;
   const bool b_col_vector = b.row_step == 0 && b.col_step == 1;
   const int kMaxColumns = 512, kMaxDistinct = 8;
-  if (rows > 1 && cols <= kMaxColumns &&
+  if (active_rows > 1 && cols <= kMaxColumns &&
       ((a_col_vector && b.full(cols)) || (b_col_vector && a.full(cols)))) {
     const int8_t* vector = a_col_vector ? input1 : input2;
     int8_t slot_of[256];
@@ -121,7 +165,7 @@ bool Binary(const char* name, const tflite::RuntimeShape& shape1,
         slot = int8_t(distinct++);
       }
     }
-    if (distinct <= kMaxDistinct && distinct * 256 * 2 <= total) {
+    if (distinct <= kMaxDistinct && distinct * 256 * 2 <= active) {
       static int8_t luts[kMaxDistinct][256];
       const int8_t* column_lut[kMaxColumns];
       for (int k = 0; k < distinct; ++k) {
@@ -136,13 +180,13 @@ bool Binary(const char* name, const tflite::RuntimeShape& shape1,
       const uint8_t* in =
           reinterpret_cast<const uint8_t*>(a_col_vector ? input2 : input1);
       int8_t* out = output;
-      for (int r = 0; r < rows; ++r) {
+      for (int r = 0; r < active_rows; ++r) {
 #pragma GCC unroll 4
         for (int col = 0; col < cols; ++col) out[col] = column_lut[col][in[col]];
         in += cols;
         out += cols;
       }
-      return Done(name, output, total);
+      return Done(name, output, active);
     }
   }
 
@@ -151,15 +195,32 @@ bool Binary(const char* name, const tflite::RuntimeShape& shape1,
   const bool a_row_scalar = a.row_step == 1 && a.col_step == 0;
   const bool b_row_scalar = b.row_step == 1 && b.col_step == 0;
   const bool memoize =
-      rows > 1 && cols >= 16 &&
+      active_rows > 1 && cols >= 16 &&
       ((a_row_scalar && b.row_step == 0) || (b_row_scalar && a.row_step == 0));
   const int8_t* row_scalars = a_row_scalar ? a.data : b.data;
+  // One value per row against a full row (see below). Rows whose scalar and
+  // full-operand contents both repeat an earlier row are copied from it.
+  const bool scalar_vs_full =
+      cols >= 64 &&
+      ((a_row_scalar && b.full(cols)) || (b_row_scalar && a.full(cols)));
   int first_row[256];
-  if (memoize) {
+  if (memoize || scalar_vs_full) {
     for (int i = 0; i < 256; ++i) first_row[i] = -1;
   }
+  // A full row against a vector shared by every row: the output row depends
+  // on the full row's contents only, so repeated rows are copied. Candidates
+  // are found through a small table indexed by a hash of the row.
+  const bool vector_vs_full =
+      active_rows > 1 && cols >= 64 && (cols & 3) == 0 &&
+      ((a.row_step == 0 && b.full(cols)) || (b.row_step == 0 && a.full(cols)));
+  const int8_t* full_rows = a.full(cols) ? a.data : b.data;
+  const int kHashSlots = 64;
+  int16_t hashed_row[kHashSlots];
+  if (vector_vs_full) {
+    for (int i = 0; i < kHashSlots; ++i) hashed_row[i] = -1;
+  }
   int8_t* out = output;
-  for (int r = 0; r < rows; ++r) {
+  for (int r = 0; r < active_rows; ++r) {
     if (memoize) {
       int& first = first_row[uint8_t(row_scalars[r])];
       if (first >= 0) {
@@ -171,10 +232,33 @@ bool Binary(const char* name, const tflite::RuntimeShape& shape1,
     }
     const int8_t* pa = a.data + r * a.row_step;
     const int8_t* pb = b.data + r * b.row_step;
+    if (vector_vs_full && r < 32767) {
+      const int8_t* row = full_rows + r * cols;
+      if ((reinterpret_cast<uintptr_t>(row) & 3) == 0) {
+        const AliasedWord* words = reinterpret_cast<const AliasedWord*>(row);
+        uint32_t hash = 0;
+#pragma GCC unroll 4
+        for (int w = 0; w < cols / 4; ++w) hash = hash * 31 + words[w];
+        int16_t& slot = hashed_row[(hash ^ (hash >> 16)) % kHashSlots];
+        if (slot >= 0 && memcmp(row, full_rows + slot * cols, cols) == 0) {
+          memcpy(out, output + slot * cols, cols);
+          out += cols;
+          continue;
+        }
+        slot = int16_t(r);
+      }
+    }
     // One value per row against a full row: the op is a function of the full
     // operand alone, so evaluate it once per distinct value in the row.
-    if (cols >= 64 && ((a_row_scalar && b.full(cols)) ||
-                       (b_row_scalar && a.full(cols)))) {
+    if (scalar_vs_full) {
+      int& first = first_row[uint8_t(row_scalars[r])];
+      if (first >= 0 && memcmp(full_rows + r * cols, full_rows + first * cols,
+                               cols) == 0) {
+        memcpy(out, output + first * cols, cols);
+        out += cols;
+        continue;
+      }
+      if (first < 0) first = r;
       const int kEmpty = 0x7fff;
       int16_t row_lut[256];
       for (int i = 0; i < 256; ++i) row_lut[i] = kEmpty;
@@ -202,7 +286,7 @@ bool Binary(const char* name, const tflite::RuntimeShape& shape1,
     }
     out += cols;
   }
-  return Done(name, output, total);
+  return Done(name, output, active);
 }
 
 // MultiplyByQuantizedMultiplier + output offset + clamp, valid for
@@ -270,7 +354,6 @@ struct Requant {
 // Sum of `count` int8 values, four at a time: flipping the sign bits makes the
 // bytes unsigned, and even/odd bytes accumulate in two 16-bit lanes that
 // cannot overflow within 128 words (128 * 2 * 255 < 65536).
-typedef uint32_t __attribute__((may_alias)) AliasedWord;
 int32_t SumBytes(const int8_t* data, int count) {
   int32_t sum = 0;
   int i = 0;
@@ -435,7 +518,8 @@ bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
   const size_t num_elements_in_axis = static_cast<size_t>(cols);
   const float scale = input_scale / output_scale;
   const float bias = -input_zero_point * scale;
-  for (int r = 0; r < rows; ++r) {
+  const int active_rows = PlanRows(rows);
+  for (int r = 0; r < active_rows; ++r) {
     const int32_t sum = SumBytes(input + r * cols, cols);
     if (same_quantization) {
       output[r] = static_cast<int8_t>(
@@ -451,6 +535,8 @@ bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
       output[r] = static_cast<int8_t>(result);
     }
   }
+  // Keep the rows nobody needs well-defined for the small ops that follow.
+  for (int r = active_rows; r < rows; ++r) output[r] = output[0];
   return Done("MEAN", output, rows);
 }
 
@@ -499,7 +585,17 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
     cached_diff_min = params.diff_min;
   }
 
-  for (int i = 0; i < outer; ++i) {
+  // Constant-attention layer: one row stands for the whole tensor.
+  const bool score_row = g_plan.dead_scores && PlanIsScores(input_shape);
+  int8_t probabilities[Plan::kMaxSequence];
+  if (score_row) {
+    if (!g_plan.row_valid) PlanFatal("softmax before the attention scores");
+    input = g_plan.row;
+    output = probabilities;
+  }
+  const int active_rows = score_row ? 1 : outer;
+
+  for (int i = 0; i < active_rows; ++i) {
     const int8_t* in = input + i * depth;
     int8_t* out = output + i * depth;
     int32_t max_in_row = -128;
@@ -544,9 +640,78 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
       out[c] = int8_t(shifted > 127 ? 127 : shifted);
     }
   }
+  if (score_row) {
+    memcpy(g_plan.row, probabilities, depth);
+    g_plan.dead_scores = false;
+    g_plan.uniform = true;
+    return true;
+  }
   return Done("SOFTMAX", output, outer * depth);
 }
 #endif  // BERT_REFERENCE_OPS
+
+void TransposeLastTwo(const tflite::RuntimeShape& input_shape,
+                      const int8_t* input, int8_t* output) {
+  const int dims = input_shape.DimensionsCount();
+  const int rows = input_shape.Dims(dims - 2);
+  const int cols = input_shape.Dims(dims - 1);
+  const int size = rows * cols;
+  const int batches = size ? input_shape.FlatSize() / size : 0;
+  for (int batch = 0; batch < batches; ++batch) {
+    for (int r = 0; r < rows; ++r) {
+      const int8_t* src = input + r * cols;
+      int8_t* dst = output + r;
+#pragma GCC unroll 4
+      for (int col = 0; col < cols; ++col) {
+        *dst = src[col];
+        dst += rows;
+      }
+    }
+    input += size;
+    output += size;
+  }
+}
+
+void PrepareMul(const TfLiteTensor* input1, const TfLiteTensor* input2,
+                const TfLiteTensor* output, int32_t output_multiplier,
+                int output_shift, int32_t input1_zero_point,
+                int32_t input2_zero_point, int32_t output_zero_point,
+                int32_t activation_min, int32_t activation_max) {
+  // Only the scalar scaling of an attention score tensor [1, heads, T, T].
+  if (output->type != kTfLiteInt8 || output->dims->size != 4 ||
+      output->dims->data[0] != 1 ||
+      output->dims->data[2] != output->dims->data[3]) {
+    return;
+  }
+  const bool scalar_is_second = tflite::NumElements(input2) == 1;
+  const TfLiteTensor* scalar = scalar_is_second ? input2 : input1;
+  const TfLiteTensor* scores = scalar_is_second ? input1 : input2;
+  if (tflite::NumElements(scalar) != 1 ||
+      tflite::NumElements(scores) != tflite::NumElements(output)) {
+    return;
+  }
+  // Same arithmetic as FastMul: is the result the same for every input?
+  bool constant = false;
+  Requant requant;
+  if (scalar->allocation_type == kTfLiteMmapRo && scalar->data.int8 != nullptr &&
+      requant.Init(output_multiplier, output_shift, output_zero_point,
+                   activation_min, activation_max)) {
+    const int32_t scalar_value =
+        scalar->data.int8[0] -
+        (scalar_is_second ? input2_zero_point : input1_zero_point);
+    const int32_t scores_zero_point =
+        scalar_is_second ? input1_zero_point : input2_zero_point;
+    const int8_t first = requant((-128 - scores_zero_point) * scalar_value);
+    constant = true;
+    for (int v = -127; v < 128; ++v) {
+      if (requant((v - scores_zero_point) * scalar_value) != first) {
+        constant = false;
+        break;
+      }
+    }
+  }
+  PlanPrepareScale(output->dims->data[3], constant);
+}
 
 void VerifyFast(const int8_t* reference_output) {
 #ifdef BERT_VERIFY_FAST
