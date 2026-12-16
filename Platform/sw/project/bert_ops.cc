@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "bert_accel.h"
 #include "bert_plan.h"
 #include "tensorflow/lite/c/common.h"
 #include "tensorflow/lite/kernels/internal/common.h"
@@ -13,12 +14,12 @@
 
 namespace bert {
 namespace {
-unsigned fast_calls, verify_mismatches;
+BERT_ZEROED unsigned fast_calls, verify_mismatches;
 
 #ifdef BERT_VERIFY_FAST
 int8_t stash[1 << 18];
-int stash_size;
-const char* stash_name;
+BERT_ZEROED int stash_size;
+BERT_ZEROED const char* stash_name;
 #endif
 
 // Called once a fast path has filled `output`. In verify mode the result is
@@ -76,6 +77,110 @@ bool Classify(const tflite::RuntimeShape& shape, const int8_t* data, int rows,
   return true;
 }
 
+// Row sums of the tensor the NPU produced last (see InvalidateRowSums).
+struct RowSums {
+  const int8_t* tensor;
+  int rows, cols;
+  int32_t sums[Plan::kMaxSequence];
+} row_sums;
+
+// Runs the op on the NPU's element-wise engine when the operands allow it:
+// one operand is streamed from memory (it must be a full tensor) and the other
+// is a full tensor, a scalar, one value per row or one vector for all rows.
+bool TryMap(const MapOp* spec, const Operand& a, const Operand& b,
+            int8_t* output, int active_rows, int cols) {
+  const int kBlock = 1024;
+  const int active = active_rows * cols;
+  if (spec == nullptr || !MapEnabled() || active < 64) return false;
+  const auto aligned = [](const void* p) {
+    return (reinterpret_cast<uintptr_t>(p) & 3) == 0;
+  };
+  const auto is_vector = [](const Operand& o) {
+    return o.row_step == 0 && o.col_step == 1;
+  };
+  // The streamed operand is a full tensor, or one vector repeated for every
+  // row while the other operand supplies one value per row.
+  const bool a_row_scalar = a.row_step == 1 && a.col_step == 0;
+  const bool b_row_scalar = b.row_step == 1 && b.col_step == 0;
+  const bool vector_stream = (is_vector(a) && b_row_scalar) ||
+                             (is_vector(b) && a_row_scalar);
+  const bool swap = vector_stream ? is_vector(b) : !a.full(cols);
+  const Operand& stream = swap ? b : a;
+  Operand other = swap ? a : b;
+  if ((!vector_stream && !stream.full(cols)) || !aligned(stream.data) ||
+      !aligned(output)) {
+    return false;
+  }
+  // A shared vector whose entries are all equal is just a scalar.
+  if (is_vector(other)) {
+    bool all_equal = true;
+    for (int i = 1; i < cols && all_equal; ++i) {
+      all_equal = other.data[i] == other.data[0];
+    }
+    if (all_equal) other.col_step = 0;
+  }
+  const bool row_scalar = other.row_step == 1 && other.col_step == 0;
+  const bool column_vector = is_vector(other);
+  const bool flat = !vector_stream && (other.full(cols) || other.scalar());
+  if (other.full(cols) && !aligned(other.data)) return false;
+  if (!flat && (cols & 3) != 0) return false;  // rows must stay word aligned
+  if (column_vector && (cols > kBlock || !aligned(other.data))) return false;
+  if (!flat && !row_scalar && !column_vector) return false;
+
+  MapOp op = *spec;
+  if (swap) {
+    op.table_a = spec->table_b;
+    op.table_b = spec->table_a;
+    op.a_offset = spec->b_offset;
+    op.b_offset = spec->a_offset;
+  }
+  MapBegin(op, output, active);
+  const bool record = active_rows <= Plan::kMaxSequence && cols <= kBlock &&
+                      (cols & 3) == 0;
+  if (flat && record && !other.scalar()) {
+    // Row by row rather than in the largest blocks, to collect row sums.
+    MapSetup(cols, nullptr);
+    for (int r = 0; r < active_rows; ++r) {
+      MapLoadB(other.data + r * cols);
+      MapRun(stream.data + r * cols, output + r * cols);
+      row_sums.sums[r] = MapSum();
+    }
+  } else if (flat) {
+    const int8_t* constant = other.scalar() ? other.data : nullptr;
+    int configured = 0;
+    for (int done = 0; done < active; done += kBlock) {
+      const int count = active - done < kBlock ? active - done : kBlock;
+      if (count != configured) MapSetup(configured = count, constant);
+      if (!constant) MapLoadB(other.data + done);
+      MapRun(stream.data + done, output + done);
+    }
+  } else if (row_scalar) {
+    for (int r = 0; r < active_rows; ++r) {
+      for (int done = 0; done < cols; done += kBlock) {
+        const int count = cols - done < kBlock ? cols - done : kBlock;
+        MapSetup(count, other.data + r);
+        MapRun(stream.data + r * stream.row_step + done,
+               output + r * cols + done);
+      }
+      if (record) row_sums.sums[r] = MapSum();
+    }
+  } else {
+    MapSetup(cols, nullptr);
+    MapLoadB(other.data);
+    for (int r = 0; r < active_rows; ++r) {
+      MapRun(stream.data + r * stream.row_step, output + r * cols);
+      if (record) row_sums.sums[r] = MapSum();
+    }
+  }
+  if (record && !(flat && other.scalar())) {
+    row_sums.tensor = output;
+    row_sums.rows = active_rows;
+    row_sums.cols = cols;
+  }
+  MapEnd();
+  return true;
+}
+
 // An attention score op in a constant-attention layer (see bert_plan.h). The
 // score tensor itself is never written: every one of its rows equals
 // g_plan.row, which this advances through the op.
@@ -114,12 +219,13 @@ template <typename Op>
 bool Binary(const char* name, const tflite::RuntimeShape& shape1,
             const int8_t* input1, const tflite::RuntimeShape& shape2,
             const int8_t* input2, const tflite::RuntimeShape& output_shape,
-            int8_t* output, Op op) {
+            int8_t* output, Op op, const MapOp* map) {
   const int dims = output_shape.DimensionsCount();
   const int total = output_shape.FlatSize();
   const int cols = dims ? output_shape.Dims(dims - 1) : 1;
   if (total < 1 || cols < 1) return false;
   const int rows = total / cols;
+  InvalidateRowSums();
   Operand a, b;
   if (!Classify(shape1, input1, rows, cols, &a) ||
       !Classify(shape2, input2, rows, cols, &b)) {
@@ -128,9 +234,18 @@ bool Binary(const char* name, const tflite::RuntimeShape& shape1,
   if (g_plan.dead_scores && PlanIsScores(output_shape)) {
     return ScoreRow(a, b, cols, op);
   }
+  // A tensor stored as a single row (all of its rows are equal).
+  if (g_plan.shared_row != nullptr) {
+    if (a.data == g_plan.shared_row && a.full(cols)) a.row_step = 0;
+    if (b.data == g_plan.shared_row && b.full(cols)) b.row_step = 0;
+    g_plan.shared_row = nullptr;
+  }
   // In the tail only the first token row is still needed.
   const int active_rows = PlanRows(rows);
   const int active = active_rows * cols;
+  if (TryMap(map, a, b, output, active_rows, cols)) {
+    return Done(name, output, active);
+  }
   // A scalar operand turns the op into a 256-entry lookup of the other one.
   if (active >= 512 && (a.scalar() != b.scalar()) &&
       (a.scalar() ? b.full(cols) : a.full(cols))) {
@@ -388,6 +503,41 @@ void ScaleTable(int32_t offset, int left_shift, int32_t multiplier, int shift,
   }
 }
 
+// Scaled-input tables are a function of four op constants, so each is built
+// once and kept (the NPU also loads them straight from here).
+const int32_t* CachedScaleTable(int32_t offset, int left_shift,
+                                int32_t multiplier, int shift, bool negate) {
+  struct Entry {
+    int32_t offset, multiplier;
+    int left_shift, shift;
+    bool negate;
+    int32_t table[256];
+  };
+  const int kEntries = 192;
+  static Entry entries[kEntries];
+  static BERT_ZEROED int used;
+  for (int i = 0; i < used; ++i) {
+    const Entry& e = entries[i];
+    if (e.offset == offset && e.multiplier == multiplier &&
+        e.left_shift == left_shift && e.shift == shift && e.negate == negate) {
+      return e.table;
+    }
+  }
+  static Entry scratch[2];
+  static BERT_ZEROED int next_scratch;
+  Entry& e = used < kEntries ? entries[used++] : scratch[next_scratch ^= 1];
+  e.offset = offset;
+  e.multiplier = multiplier;
+  e.left_shift = left_shift;
+  e.shift = shift;
+  e.negate = negate;
+  ScaleTable(offset, left_shift, multiplier, shift, e.table);
+  if (negate) {
+    for (int i = 0; i < 256; ++i) e.table[i] = -e.table[i];
+  }
+  return e.table;
+}
+
 bool AddSub(const char* name, bool subtract, const tflite::ArithmeticParams& p,
             const tflite::RuntimeShape& shape1, const int8_t* input1,
             const tflite::RuntimeShape& shape2, const int8_t* input2,
@@ -400,20 +550,18 @@ bool AddSub(const char* name, bool subtract, const tflite::ArithmeticParams& p,
                     p.quantized_activation_min, p.quantized_activation_max)) {
     return false;
   }
-  static int32_t table1[256], table2[256];
-  ScaleTable(p.input1_offset, p.left_shift, p.input1_multiplier, p.input1_shift,
-             table1);
-  ScaleTable(p.input2_offset, p.left_shift, p.input2_multiplier, p.input2_shift,
-             table2);
-  if (subtract) {
-    for (int i = 0; i < 256; ++i) table2[i] = -table2[i];
-  }
-  const int32_t* const t1 = table1;
-  const int32_t* const t2 = table2;
+  const int32_t* const t1 = CachedScaleTable(
+      p.input1_offset, p.left_shift, p.input1_multiplier, p.input1_shift, false);
+  const int32_t* const t2 = CachedScaleTable(
+      p.input2_offset, p.left_shift, p.input2_multiplier, p.input2_shift,
+      subtract);
+  const MapOp map = {0, t1, t2, 0, 0, p.output_multiplier,
+                     p.output_shift, p.output_offset,
+                     p.quantized_activation_min, p.quantized_activation_max};
   return Binary(name, shape1, input1, shape2, input2, output_shape, output,
                 [=](int8_t x, int8_t y) -> int8_t {
                   return requant(t1[uint8_t(x)] + t2[uint8_t(y)]);
-                });
+                }, &map);
 }
 }  // namespace
 
@@ -465,10 +613,15 @@ bool FastMul(const tflite::ArithmeticParams& p,
     return false;
   }
   const int32_t offset1 = p.input1_offset, offset2 = p.input2_offset;
+  const MapOp map = {1, nullptr, nullptr, offset1, offset2, p.output_multiplier,
+                     p.output_shift, p.output_offset,
+                     p.quantized_activation_min, p.quantized_activation_max};
+  const bool map_ok = offset1 >= -256 && offset1 <= 255 && offset2 >= -256 &&
+                      offset2 <= 255;
   return Binary("MUL", shape1, input1, shape2, input2, output_shape, output,
                 [=](int8_t x, int8_t y) -> int8_t {
                   return requant((offset1 + x) * (offset2 + y));
-                });
+                }, map_ok ? &map : nullptr);
 }
 
 bool FastSquaredDifference(const tflite::ArithmeticParams& p,
@@ -486,18 +639,21 @@ bool FastSquaredDifference(const tflite::ArithmeticParams& p,
                     p.quantized_activation_min, p.quantized_activation_max)) {
     return false;
   }
-  static int32_t table1[256], table2[256];
-  ScaleTable(p.input1_offset, p.left_shift, p.input1_multiplier, p.input1_shift,
-             table1);
-  ScaleTable(p.input2_offset, p.left_shift, p.input2_multiplier, p.input2_shift,
-             table2);
-  const int32_t* const t1 = table1;
-  const int32_t* const t2 = table2;
+  const int32_t* const t1 = CachedScaleTable(
+      p.input1_offset, p.left_shift, p.input1_multiplier, p.input1_shift, false);
+  const int32_t* const t2 = CachedScaleTable(
+      p.input2_offset, p.left_shift, p.input2_multiplier, p.input2_shift, false);
+  const MapOp map = {2, t1, t2, 0, 0, p.output_multiplier,
+                     p.output_shift, p.output_offset,
+                     p.quantized_activation_min, p.quantized_activation_max};
+  // The engine squares an 18-bit difference: |scaled input| must stay below
+  // 2^16, which holds for (offset + value) << left_shift with left_shift <= 7.
+  const bool map_ok = p.left_shift >= 0 && p.left_shift <= 7;
   return Binary("SQUARED_DIFFERENCE", shape1, input1, shape2, input2,
                 output_shape, output, [=](int8_t x, int8_t y) -> int8_t {
                   const int32_t diff = t1[uint8_t(x)] - t2[uint8_t(y)];
                   return requant(diff * diff);
-                });
+                }, map_ok ? &map : nullptr);
 }
 
 bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
@@ -518,9 +674,34 @@ bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
   const size_t num_elements_in_axis = static_cast<size_t>(cols);
   const float scale = input_scale / output_scale;
   const float bias = -input_zero_point * scale;
+  Trace('m');
   const int active_rows = PlanRows(rows);
+  const bool recorded = row_sums.tensor == input && row_sums.cols == cols &&
+                        row_sums.rows >= active_rows;
+  // The float path below is monotone in the sum (for a positive scale), so
+  // two sums with the same result bound an interval with that result.
+  struct Interval { int32_t low, high; int8_t value; bool valid; };
+  const int kIntervals = 4;
+  Interval intervals[kIntervals] = {};
+  int next_interval = 0;
+  const bool monotone = scale > 0.0f;
   for (int r = 0; r < active_rows; ++r) {
-    const int32_t sum = SumBytes(input + r * cols, cols);
+    const int32_t sum =
+        recorded ? row_sums.sums[r] : SumBytes(input + r * cols, cols);
+    if (!same_quantization && monotone) {
+      int hit = -1;
+      for (int i = 0; i < kIntervals; ++i) {
+        if (intervals[i].valid && sum >= intervals[i].low &&
+            sum <= intervals[i].high) {
+          hit = i;
+          break;
+        }
+      }
+      if (hit >= 0) {
+        output[r] = intervals[hit].value;
+        continue;
+      }
+    }
     if (same_quantization) {
       output[r] = static_cast<int8_t>(
           sum / static_cast<int32_t>(num_elements_in_axis));
@@ -533,8 +714,22 @@ bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
       result = tflite::TfLiteMax(
           result, static_cast<float>(std::numeric_limits<int8_t>::min()));
       output[r] = static_cast<int8_t>(result);
+      if (monotone) {
+        int slot = -1;
+        for (int i = 0; i < kIntervals; ++i) {
+          if (intervals[i].valid && intervals[i].value == output[r]) slot = i;
+        }
+        if (slot >= 0) {
+          if (sum < intervals[slot].low) intervals[slot].low = sum;
+          if (sum > intervals[slot].high) intervals[slot].high = sum;
+        } else {
+          intervals[next_interval] = {sum, sum, output[r], true};
+          next_interval = (next_interval + 1) % kIntervals;
+        }
+      }
     }
   }
+  InvalidateRowSums();
   // Keep the rows nobody needs well-defined for the small ops that follow.
   for (int r = active_rows; r < rows; ++r) output[r] = output[0];
   return Done("MEAN", output, rows);
@@ -550,6 +745,8 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
       gemmlowp::FixedPoint<int32_t, kScaledDiffIntegerBits>;
   using FixedPoint0 = gemmlowp::FixedPoint<int32_t, 0>;
 
+  Trace('s');
+  InvalidateRowSums();
   const int dims = input_shape.DimensionsCount();
   if (dims < 1 || input_shape.FlatSize() != output_shape.FlatSize()) {
     return false;
@@ -562,9 +759,9 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
   static int32_t exp_q0[256];   // exp in Q0.31; 0 marks "below diff_min"
   static int32_t exp_acc[256];  // the same value rescaled for accumulation
   static bool exp_valid[256];
-  static bool cached;
-  static int32_t cached_multiplier, cached_shift;
-  static int cached_diff_min;
+  static BERT_ZEROED bool cached;
+  static BERT_ZEROED int32_t cached_multiplier, cached_shift;
+  static BERT_ZEROED int cached_diff_min;
   if (!cached || cached_multiplier != params.input_multiplier ||
       cached_shift != params.input_left_shift ||
       cached_diff_min != params.diff_min) {
@@ -595,9 +792,25 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
   }
   const int active_rows = score_row ? 1 : outer;
 
+  int first_computed = -1, last_computed = -1;
   for (int i = 0; i < active_rows; ++i) {
     const int8_t* in = input + i * depth;
     int8_t* out = output + i * depth;
+    // Attention rows repeat a lot: reuse the result of an identical row.
+    int same = -1;
+    if (last_computed >= 0 &&
+        memcmp(in, input + last_computed * depth, depth) == 0) {
+      same = last_computed;
+    } else if (first_computed >= 0 && first_computed != last_computed &&
+               memcmp(in, input + first_computed * depth, depth) == 0) {
+      same = first_computed;
+    }
+    if (same >= 0) {
+      memcpy(out, output + same * depth, depth);
+      continue;
+    }
+    if (first_computed < 0) first_computed = i;
+    last_computed = i;
     int32_t max_in_row = -128;
 #pragma GCC unroll 4
     for (int c = 0; c < depth; ++c) {
@@ -649,6 +862,8 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
   return Done("SOFTMAX", output, outer * depth);
 }
 #endif  // BERT_REFERENCE_OPS
+
+void InvalidateRowSums() { row_sums.tensor = nullptr; }
 
 void TransposeLastTwo(const tflite::RuntimeShape& input_shape,
                       const int8_t* input, int8_t* output) {

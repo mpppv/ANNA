@@ -4,6 +4,7 @@
 #include <string.h>
 #include <vector>
 
+#include "bert_accel.h"
 #include "bert_ops.h"
 #include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
@@ -20,6 +21,18 @@ namespace bert {
 bool Enabled() { return false; }
 void Matrix(const tflite::FullyConnectedParams&, int, int, int, const int8_t*,
             const int8_t*, const int32_t*, int8_t*, int) {}
+void Trace(char) {}
+bool MatrixToPanels(const tflite::FullyConnectedParams&, int, int, int,
+                    const int8_t*, const int8_t*, const int32_t*, const int8_t*) {
+  return false;
+}
+bool MapEnabled() { return false; }
+void MapBegin(const MapOp&, int8_t*, size_t) {}
+void MapSetup(int, const int8_t*) {}
+void MapLoadB(const int8_t*) {}
+void MapRun(const int8_t*, int8_t*) {}
+int32_t MapSum() { return 0; }
+void MapEnd() {}
 }  // namespace bert
 
 static uint64_t rng_state = 88172645463325252ull;
@@ -188,6 +201,11 @@ static void TestSoftmax(int iterations) {
     std::vector<int8_t> in(rows * cols), fast(rows * cols, 1), ref(rows * cols, 2);
     Fill(in, Range(0, 2));
     if (Rand() % 3 == 0) for (int r = 0; r < rows; ++r) in[r * cols + Range(0, cols - 1)] = 127;
+    if (Rand() % 2 == 0) {  // repeated rows exercise the row reuse
+      for (int r = 1; r < rows; ++r) {
+        if (Rand() % 2) memcpy(in.data() + r * cols, in.data() + Range(0, r - 1) * cols, cols);
+      }
+    }
     SoftmaxParams p = {};
     const double beta = Rand() % 3 ? 1.0 : 0.25 * Range(1, 16);
     const double scale = 0.0005 * Range(1, 800);

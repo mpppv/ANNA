@@ -6,12 +6,15 @@
 
 | Part | Where | How |
 |---|---|---|
-| FULLY_CONNECTED, BATCH_MATMUL | NPU (`Platform/hw/srcs/NPU.v`, `bert_*.v`) | 64x64-tile int8 matrix engine, 4x4 processing elements with 4 MACs each, AXI burst DMA for operands and results, requantization in hardware |
+| FULLY_CONNECTED, BATCH_MATMUL | NPU (`Platform/hw/srcs/NPU.v`, `bert_*.v`) | 64x64-tile int8 matrix engine, 4x4 processing elements with 4 MACs each, requantization in hardware, AXI burst DMA for operands and results |
+| FULLY_CONNECTED operand loading | NPU (`bert_packed_loader.v`) + CPU | Weights (once, in Prepare) and activations are laid out as contiguous 4 KB panels, so a panel is read with bursts of up to 256 beats instead of one 16-beat burst per row |
+| ADD, SUB, MUL, SQUARED_DIFFERENCE | NPU (`bert_map.v`) | Element-wise engine: table lookup or 9x9 multiply, the same double-rounding requantization, long read/write bursts; also reports each row's sum |
+| MEAN | CPU, using the row sums reported by the NPU | |
 | TRANSPOSE of the attention heads | NPU | DMA row copy |
-| ADD, SUB, MUL, SQUARED_DIFFERENCE, MEAN, SOFTMAX | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast paths for the int8 reference kernels (lookup tables, a single-add form of the double-rounding requantization, reuse of repeated rows) |
+| SOFTMAX, RSQRT, remaining element-wise cases | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast paths for the int8 reference kernels (lookup tables, a single-add form of the requantization, reuse of repeated rows and values) |
 | Encoder-level skipping | CPU (`Platform/sw/project/bert_plan.cc`) | See "Dynamic skipping" below |
 
-All TFLM changes are in `Platform/sw/tflm_patches`; nothing under `tflite-micro/` is modified. The model file is the provided `bert_medium_int8.tflite`, unchanged, and the memory layout is the default one.
+All TFLM changes are in `Platform/sw/tflm_patches`; nothing under `tflite-micro/` is modified. The model file is the provided `bert_medium_int8.tflite`, unchanged. The AXI interface, block design, constraints, `build_SoC.tcl` and the linker script are unchanged; the NPU only uses its existing AXI master (bursts stay within 4 KB pages and 256 beats).
 
 ### Dynamic skipping
 
@@ -22,28 +25,38 @@ Every decision below is taken from the model's constants and graph structure, ne
 
 ### Processing done in Prepare (AllocateTensors)
 
-- `MUL` Prepare evaluates each attention-score scaling op for all 256 inputs to find the constant layers used by item 1 above (`bert::PrepareMul`). At run time the op is evaluated for all 256 inputs again before the result is relied on.
-- No weights are rearranged or copied, and no other tables are built in Prepare.
+- `FULLY_CONNECTED` Prepare copies each constant weight tensor into the panel order the NPU loads (`bert::PackWeights`): 64 rows x 64 bytes per panel, one panel per 64 output channels and 64 bytes of depth. The copies (about 24 MB) live in a static pool in `.bss`; the values are unchanged.
+- `MUL` Prepare evaluates each attention-score scaling op for all 256 inputs to find the constant layers used by the dynamic skipping (`bert::PrepareMul`). At run time the op is evaluated for all 256 inputs again before the result is relied on.
 
-### Results on the Arty A7-100T (65 MHz, post-route WNS +0.131 ns)
+### Results on the Arty A7-100T (65 MHz)
+
+Post-route timing: WNS +0.354 ns, WHS +0.013 ns. NPU utilization: 5707 LUTs, 2563 FFs, 29 RAMB18, 89 DSP48.
 
 | | Cycles per inference | Time per inference |
 |---|---|---|
 | Provided software-only reference (from the spec) | about 52.6e9 | about 810 s |
-| This design, public test cases | about 4.1e8 | about 6.4 s |
+| This design, public test cases | about 1.17e8 | about 1.8 s |
 
-All five public test cases pass. The cycle count varies slightly with the input (4.10e8 to 4.20e8 on the public cases) because repeated rows are reused.
+All five public test cases pass. The cycle count varies slightly with the input (reuse of repeated rows in the CPU kernels).
 
 ### Build options (`APP_DEFINES` in `Platform/sw/project.mk`)
 
 - `-DBERT_PRINT_METRICS` print NPU and fast-path counters after every test case (off by default so the output matches the reference format).
 - `-DBERT_NO_SHORTCUTS` disable the dynamic skipping.
 - `-DBERT_REFERENCE_OPS` use the TFLM reference kernels for the element-wise ops (also disables the skipping).
-- `-DBERT_VERIFY_FAST` run every fast path next to its reference kernel and report any difference.
+- `-DBERT_VERIFY_FAST` run every fast path (including the NPU's element-wise engine) next to its reference kernel and report any difference.
+- `-DBERT_NO_MAP` keep the element-wise ops on the CPU; `-DBERT_NO_PACKED` use the row-by-row operand loader.
+- `-DBERT_TRACE` print one character per accelerator step (locates a hang on the board).
 
-### Verification tools (`Platform/sw/tools`, not part of the firmware)
+### Verification tools (not part of the firmware)
 
-- `run_host_test.sh` randomized bit-exactness test of the fast kernels against the TFLM reference kernels on the host.
-- `run_emu.sh` runs `build/sw/main.bin` in an RV32IM instruction-level emulator with a behavioural NPU model (no board needed).
-- `diff_test.sh` compares the default build against the reference-kernel build on synthetic inputs (random token ids, several mask shapes) in the emulator.
-- `board_run.py` programs the FPGA, uploads the firmware and runs the `t` menu entry without keyboard interaction.
+- Lab menu entry `n` (NPU self-test, `Platform/sw/project/npu_selftest.cc`): runs every NPU command and the kernel paths built on them on pseudo-random data on the board and compares with a CPU reference.
+- `Platform/hw/sim/run_sim.sh`: RTL simulation of `NPU.v` (Icarus Verilog) against a Python reference model, with an AXI memory model that randomizes latency and back-pressure.
+- `Platform/sw/tools/run_host_test.sh`: randomized bit-exactness test of the CPU kernels against the TFLM reference kernels on the host.
+- `Platform/sw/tools/run_emu.sh`: runs `build/sw/main.bin` in an RV32IM instruction-level emulator with a behavioural NPU model (no board needed). Memory outside the image starts as garbage and misaligned accesses are reported, as on the board.
+- `Platform/sw/tools/diff_test.sh`: compares the default build against the reference-kernel build on synthetic inputs (random token ids, several mask shapes) in the emulator.
+- `Platform/sw/tools/board_run.py [--selftest]`: programs the FPGA, uploads the firmware and runs the inference (or the self-test) without keyboard interaction.
+
+### Note on zero-initialized variables
+
+The startup code clears `.bss` only, while the compiler places zero-initialized variables of 8 bytes or less in `.sbss`, which the linker script puts after `__bss_end`. Such variables start with whatever the DDR holds at power-up. All state of this project that must start at zero is therefore placed in `.bss` explicitly (`BERT_ZEROED` in `bert_accel.h`).

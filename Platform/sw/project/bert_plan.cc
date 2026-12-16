@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "bert_accel.h"
+#include "bert_ops.h"
 
 namespace bert {
 Plan g_plan;
@@ -16,6 +17,7 @@ void ResetInference() {
   Plan& p = g_plan;
   p.fc_index = p.matmuls = 0;
   p.dead_scores = p.row_valid = p.uniform = p.identical_rows = p.tail = false;
+  p.shared_row = nullptr;
 }
 }  // namespace
 
@@ -63,6 +65,8 @@ void PlanPrepareScale(int sequence, bool constant) {
 void PlanFullyConnected(const tflite::FullyConnectedParams& params, int rows,
                         int cols, int depth, const int8_t* x, const int8_t* w,
                         const int32_t* bias, int8_t* y) {
+  InvalidateRowSums();
+  Trace('F');
   Plan& p = g_plan;
   if (!PlanEnabled() || p.sequence <= 0 || rows != p.sequence) {
     Matrix(params, rows, cols, depth, x, w, bias, y, cols);
@@ -81,24 +85,30 @@ void PlanFullyConnected(const tflite::FullyConnectedParams& params, int rows,
   if (p.dead_scores && (role == kQuery || role == kKey)) return;
 
   int compute = rows;
-  bool replicate = false;
+  p.shared_row = nullptr;
   if (role >= kAttentionOutput) {
     if (p.tail) {
       compute = 1;
     } else if (role == kAttentionOutput && p.identical_rows) {
+      // Every input row is the same, so every output row is: store one and
+      // let the residual ADD that follows read it as a shared vector.
       compute = 1;
-      replicate = true;
+      p.shared_row = y;
     }
   }
-  Matrix(params, compute, cols, depth, x, w, bias, y, cols);
-  if (replicate) {
-    for (int r = 1; r < rows; ++r) memcpy(y + r * cols, y, cols);
+  // The FFN's first projection feeds only its second one, so its result can
+  // stay inside the NPU's memory layout.
+  if (role != kFfnIn ||
+      !MatrixToPanels(params, compute, cols, depth, x, w, bias, y)) {
+    Matrix(params, compute, cols, depth, x, w, bias, y, cols);
   }
   if (role == kAttentionOutput) p.identical_rows = false;
   if (role == kFfnOut && layer == p.layers - 1) ResetInference();
 }
 
 int PlanBatchMatMul(int rows, int cols, int depth) {
+  InvalidateRowSums();
+  Trace('B');
   Plan& p = g_plan;
   if (!PlanEnabled() || p.sequence <= 0 || rows != p.sequence) return 0;
   const int layer = (p.fc_index - 1) / kFcPerLayer;
@@ -119,10 +129,9 @@ int PlanBatchMatMul(int rows, int cols, int depth) {
 void PlanUniformMatMul(const tflite::FullyConnectedParams& params, int rows,
                        int cols, int depth, const int8_t* b, int8_t* c) {
   // Every row of the left operand equals g_plan.row, so every output row is
-  // the same: compute one and copy it (the tail only reads row 0).
+  // the same. Only row 0 is computed: the attention output projection that
+  // consumes this (through the head transpose) reads a single row.
+  (void)rows;
   Matrix(params, 1, cols, depth, g_plan.row, b, nullptr, c, cols);
-  if (!g_plan.tail) {
-    for (int r = 1; r < rows; ++r) memcpy(c + r * cols, c, cols);
-  }
 }
 }  // namespace bert

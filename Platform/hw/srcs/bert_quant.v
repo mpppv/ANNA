@@ -1,18 +1,18 @@
 `timescale 1ns / 1ps
 // Scalar TFLM double-rounding path. (product + 2^30) >>> 31 also gives
 // gemmlowp's truncation toward zero for its negative-product nudge.
-module bert_quant (
-  input wire clk_i, input wire rst_ni, input wire valid_i, input wire [5:0] col_i,
+module bert_quant #(parameter COL_W = 6) (
+  input wire clk_i, input wire rst_ni, input wire valid_i, input wire [COL_W-1:0] col_i,
   input wire signed [31:0] sum_i, input wire signed [31:0] bias_i,
   input wire signed [31:0] multiplier_i, input wire signed [7:0] shift_i,
   input wire signed [8:0] offset_i, input wire signed [7:0] min_i, max_i,
-  output wire valid_o, output wire [5:0] col_o, output reg [7:0] value_o
+  output wire valid_o, output wire [COL_W-1:0] col_o, output reg [7:0] value_o
 );
   reg signed [31:0] acc_q, scaled_q, high_q, rounded_q;
   (* use_dsp = "yes" *) reg signed [63:0] product_q;
   reg overflow_q;
   reg [5:0] valid_q;
-  reg [5:0] col_q [0:5];
+  reg [COL_W-1:0] col_q [0:5];
   wire [4:0] left_shift = shift_i[7] ? 5'd0 : shift_i[4:0];
   wire [4:0] right_shift = shift_i[7] ? -shift_i[4:0] : 5'd0;
   wire [31:0] mask = (32'd1 << right_shift) - 1'b1;

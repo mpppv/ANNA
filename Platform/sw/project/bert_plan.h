@@ -40,6 +40,9 @@ struct Plan {
   bool uniform;                    // SOFTMAX done: row[] is every probability row
   bool identical_rows;             // attention output rows are all the same
   bool tail;                       // only token 0 is still needed
+  // Tensor whose rows are all equal; only its first row is stored. The next
+  // element-wise op reads it as one vector shared by every row.
+  const int8_t* shared_row;
   int8_t row[kMaxSequence];
 };
 extern Plan g_plan;

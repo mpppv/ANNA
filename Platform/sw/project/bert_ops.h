@@ -42,6 +42,10 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
                  const tflite::RuntimeShape& input_shape, const int8_t* input,
                  const tflite::RuntimeShape& output_shape, int8_t* output);
 
+// The NPU reports the sum of every row it produces, which is exactly what a
+// MEAN over that tensor needs. Any other op in between must drop them.
+void InvalidateRowSums();
+
 // output[..., c, r] = input[..., r, c] (BATCH_MATMUL's operand transpose).
 void TransposeLastTwo(const tflite::RuntimeShape& input_shape,
                       const int8_t* input, int8_t* output);

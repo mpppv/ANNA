@@ -2,7 +2,9 @@
 """Non-interactive board run: program the FPGA, upload the firmware over JTAG,
 run the TFLM menu entry and print everything the board says.
 
-    python3 sw/tools/board_run.py [build/sw/main.bin] [build/out.bit]
+    python3 sw/tools/board_run.py [--selftest] [build/sw/main.bin] [build/out.bit]
+
+--selftest runs the lab menu's NPU self-test instead of the inference.
 
 Run from Platform/. The serial port is opened before the FPGA is programmed so
 the bootloader's SYNC is not missed (no reset button needed).
@@ -42,6 +44,9 @@ def pump(ser, captured, until, timeout):
 
 
 def main():
+    selftest = "--selftest" in sys.argv
+    if selftest:
+        sys.argv.remove("--selftest")
     bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(PLATFORM, "build/sw/main.bin")
     bit_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(PLATFORM, "build/out.bit")
     port = upload.find_port()
@@ -74,11 +79,21 @@ def main():
         ser.write(upload.BOOT_DONE)
         ser.flush()
         pump(ser, "", "main> ", 60)
-        ser.write(b"t")
-        ser.flush()
         start = time.time()
-        text = pump(ser, "", "Total for", RUN_TIMEOUT_S)
-        pump(ser, text[text.index("Total for"):], "ms", 30)
+        if selftest:
+            # Lab menu -> NPU self-test. A command that hangs shows as a timeout
+            # right after the line naming the case.
+            ser.write(b"l")
+            ser.flush()
+            pump(ser, "", "lab0> ", 30)
+            ser.write(b"n")
+            ser.flush()
+            pump(ser, "", "NPU self-test:", 120)
+        else:
+            ser.write(b"t")
+            ser.flush()
+            text = pump(ser, "", "Total for", RUN_TIMEOUT_S)
+            pump(ser, text[text.index("Total for"):], "ms", 30)
         time.sleep(0.5)
         if ser.in_waiting:
             sys.stdout.write(ser.read(ser.in_waiting).decode("utf-8", "replace"))

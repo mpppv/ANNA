@@ -50,7 +50,7 @@ module NPU (
   localparam [4:0] Idle = 0, BiasStart = 1, BiasWait = 2, LoadFirst = 3, WaitFirst = 4,
                    Compute = 5, Overlap = 6, Join = 7, ReadSums = 8, QuantDrain = 9,
                    WriteStart = 10, WriteWait = 11, CopyStart = 12, CopyWait = 13,
-                   Finish = 14;
+                   Finish = 14, MapWait = 15;
   reg [4:0] state_q, state_d;
   reg [31:0] a_q, b_q, c_q, bias_q, dst_stride_q;
   reg [15:0] depth_q;
@@ -70,16 +70,68 @@ module NPU (
   wire [6:0] row_bytes = {1'b0, last_n_q} + 7'd1;
   wire valid_shape = rs1_i >= 1 && rs1_i <= 64 && rs2_i >= 1 && rs2_i <= 64 &&
                      depth_q != 0 && dst_stride_q >= rs2_i;
-  wire matrix_cmd = funct3_i == 4'd6 && funct7_i == 32'd5;
+  // 10 = matrix tile whose operands are packed panels (bert_packed_loader).
+  reg panels_q;
+  wire packed_cmd = funct3_i == 4'd6 && funct7_i == 32'd10;
+  wire valid_packed = a_q[1:0] == 0 && b_q[1:0] == 0;
+  wire matrix_cmd = funct3_i == 4'd6 &&
+                    (funct7_i == 32'd5 || (packed_cmd && valid_packed));
   wire copy_cmd = funct3_i == 4'd6 && funct7_i == 32'd6;
   wire valid_copy = rs1_i != 0 && rs1_i <= 65535;
   wire accepted = state_q == Idle && NPU_start;
-  wire rd_done, rd_error, rd_valid, ld_request, ld_busy, ld_error;
+  // Element-wise engine (bert_map): 7 = setup, 8 = load a table or the B
+  // block, 9 = run one block. Pointers must be word aligned.
+  reg [10:0] map_count_q;
+  reg [1:0] map_mode_q;
+  reg map_b_const_en_q;
+  reg [7:0] map_b_const_q;
+  wire map_load_cmd = funct3_i == 4'd6 && funct7_i == 32'd8;
+  wire map_run_cmd = funct3_i == 4'd6 && funct7_i == 32'd9;
+  wire map_valid = map_count_q != 0 && map_count_q <= 11'd1024 && rs1_i[1:0] == 0 &&
+                   (map_load_cmd ? rs2_i < 3 : rs2_i[1:0] == 0);
+  wire map_start = accepted && (map_load_cmd || map_run_cmd) && map_valid;
+  wire map_done, map_error;
+  wire signed [18:0] map_sum;
+  wire map_sel = state_q == MapWait;
+  wire [31:0] pk_araddr;
+  wire [7:0] pk_arlen;
+  wire pk_arvalid, pk_rready, pk_busy;
+  wire [31:0] rd_araddr, wr_awaddr, wr_wdata, map_araddr, map_awaddr, map_wdata;
+  wire [7:0] rd_arlen, wr_awlen, map_arlen, map_awlen;
+  wire [3:0] wr_wstrb, map_wstrb;
+  wire rd_arvalid, rd_rready, wr_awvalid, wr_wvalid, wr_wlast, wr_bready;
+  wire map_arvalid, map_rready, map_awvalid, map_wvalid, map_wlast, map_bready;
+  assign M_AXI_ARADDR = map_sel ? map_araddr : pk_busy ? pk_araddr : rd_araddr;
+  assign M_AXI_ARLEN = map_sel ? map_arlen : pk_busy ? pk_arlen : rd_arlen;
+  assign M_AXI_ARVALID = map_sel ? map_arvalid : pk_busy ? pk_arvalid : rd_arvalid;
+  assign M_AXI_RREADY = map_sel ? map_rready : pk_busy ? pk_rready : rd_rready;
+  assign M_AXI_AWADDR = map_sel ? map_awaddr : wr_awaddr;
+  assign M_AXI_AWLEN = map_sel ? map_awlen : wr_awlen;
+  assign M_AXI_AWVALID = map_sel ? map_awvalid : wr_awvalid;
+  assign M_AXI_WDATA = map_sel ? map_wdata : wr_wdata;
+  assign M_AXI_WSTRB = map_sel ? map_wstrb : wr_wstrb;
+  assign M_AXI_WVALID = map_sel ? map_wvalid : wr_wvalid;
+  assign M_AXI_WLAST = map_sel ? map_wlast : wr_wlast;
+  assign M_AXI_BREADY = map_sel ? map_bready : wr_bready;
+  wire rd_done, rd_error, rd_valid, ld_request, row_busy, row_error;
   wire [31:0] rd_word, ld_addr;
   wire [3:0] rd_keep;
-  wire [5:0] rd_idx, ld_row;
-  wire ld_bank_b, ld_fill;
-  wire [35:0] centered;
+  wire [5:0] rd_idx, row_row;
+  wire row_bank_b, row_fill;
+  wire [35:0] row_centered;
+  wire pk_fill, pk_bank_b, pk_error;
+  wire [5:0] pk_row;
+  wire [3:0] pk_word;
+  wire [35:0] pk_centered;
+  wire ld_busy = panels_q ? pk_busy : row_busy;
+  wire ld_error = panels_q ? pk_error : row_error;
+  wire ld_fill = panels_q ? pk_fill : row_fill;
+  wire ld_bank_b = panels_q ? pk_bank_b : row_bank_b;
+  wire [5:0] ld_row = panels_q ? pk_row : row_row;
+  wire [3:0] ld_word = panels_q ? pk_word : rd_idx[3:0];
+  wire [35:0] centered = panels_q ? pk_centered : row_centered;
+  wire load_start = state_q == LoadFirst || (state_q == Overlap && has_next);
+
   wire array_busy;
   wire [31:0] result;
   wire [3:0] wr_index;
@@ -120,22 +172,34 @@ module NPU (
     .addr_i(reading_bias ? bias_q : copy_q ? copy_src_q : ld_addr),
     .bytes_i(read_bytes), .done_o(rd_done), .error_o(rd_error),
     .word_valid_o(rd_valid), .word_o(rd_word), .keep_o(rd_keep), .index_o(rd_idx),
-    .araddr_o(M_AXI_ARADDR), .arlen_o(M_AXI_ARLEN), .arvalid_o(M_AXI_ARVALID),
-    .arready_i(M_AXI_ARREADY), .rdata_i(M_AXI_RDATA), .rresp_i(M_AXI_RRESP),
-    .rvalid_i(M_AXI_RVALID), .rlast_i(M_AXI_RLAST), .rready_o(M_AXI_RREADY)
+    .araddr_o(rd_araddr), .arlen_o(rd_arlen), .arvalid_o(rd_arvalid),
+    .arready_i(M_AXI_ARREADY && !map_sel && !pk_busy), .rdata_i(M_AXI_RDATA), .rresp_i(M_AXI_RRESP),
+    .rvalid_i(M_AXI_RVALID && !map_sel && !pk_busy), .rlast_i(M_AXI_RLAST), .rready_o(rd_rready)
   );
   bert_panel_loader u_loader (
-    .clk_i(clk), .rst_ni(rst_n), .start_i(state_q == LoadFirst || (state_q == Overlap && has_next)),
+    .clk_i(clk), .rst_ni(rst_n), .start_i(load_start && !panels_q),
     .a_base_i(a_q + {16'd0, load_k_q}), .b_base_i(b_q + {16'd0, load_k_q}),
     .stride_i(depth_q), .last_a_i(last_m_q), .last_b_i(last_n_q),
     .a_offset_i(a_offset_q), .b_offset_i(b_offset_q), .request_o(ld_request),
     .addr_o(ld_addr), .done_i(rd_done), .error_i(rd_error), .word_valid_i(rd_valid),
-    .word_i(rd_word), .keep_i(rd_keep), .fill_o(ld_fill), .bank_b_o(ld_bank_b),
-    .row_o(ld_row), .data_o(centered), .busy_o(ld_busy), .error_o(ld_error)
+    .word_i(rd_word), .keep_i(rd_keep), .fill_o(row_fill), .bank_b_o(row_bank_b),
+    .row_o(row_row), .data_o(row_centered), .busy_o(row_busy), .error_o(row_error)
+  );
+  bert_packed_loader u_packed (
+    .clk_i(clk), .rst_ni(rst_n), .start_i(load_start && panels_q),
+    .a_base_i(a_q + {10'd0, load_k_q[15:6], 12'd0}),
+    .b_base_i(b_q + {10'd0, load_k_q[15:6], 12'd0}),
+    .last_a_i(last_m_q), .last_b_i(last_n_q),
+    .a_offset_i(a_offset_q), .b_offset_i(b_offset_q),
+    .fill_o(pk_fill), .bank_b_o(pk_bank_b), .row_o(pk_row), .word_o(pk_word),
+    .data_o(pk_centered), .busy_o(pk_busy), .error_o(pk_error),
+    .araddr_o(pk_araddr), .arlen_o(pk_arlen), .arvalid_o(pk_arvalid),
+    .arready_i(M_AXI_ARREADY && pk_busy), .rdata_i(M_AXI_RDATA), .rresp_i(M_AXI_RRESP),
+    .rvalid_i(M_AXI_RVALID && pk_busy), .rlast_i(M_AXI_RLAST), .rready_o(pk_rready)
   );
   bert_array u_array (
     .clk_i(clk), .rst_ni(rst_n), .fill_i(ld_fill), .fill_b_i(ld_bank_b),
-    .fill_page_i(load_page_q), .fill_row_i(ld_row), .fill_word_i(rd_idx[3:0]),
+    .fill_page_i(load_page_q), .fill_row_i(ld_row), .fill_word_i(ld_word),
     .data_i(centered), .start_i(state_q == Compute), .page_i(page_q),
     .clear_i(k_q == 0), .words_i(rounded_bytes[6:2]),
     .last_rm_i(last_m_q[5:2]), .last_cn_i(last_n_q[5:2]), .busy_o(array_busy),
@@ -152,10 +216,26 @@ module NPU (
     .clk_i(clk), .rst_ni(rst_n), .start_i(state_q == WriteStart), .addr_i(dst_addr_q),
     .bytes_i(copy_q ? 7'd64 : row_bytes), .done_o(wr_done), .error_o(wr_error),
     .index_o(wr_index), .current_i(output_mem[wr_index]), .previous_i(output_mem[prev_index]),
-    .awaddr_o(M_AXI_AWADDR), .awlen_o(M_AXI_AWLEN), .awvalid_o(M_AXI_AWVALID),
-    .awready_i(M_AXI_AWREADY), .wdata_o(M_AXI_WDATA), .wstrb_o(M_AXI_WSTRB),
-    .wvalid_o(M_AXI_WVALID), .wlast_o(M_AXI_WLAST), .wready_i(M_AXI_WREADY),
-    .bvalid_i(M_AXI_BVALID), .bresp_i(M_AXI_BRESP), .bready_o(M_AXI_BREADY)
+    .awaddr_o(wr_awaddr), .awlen_o(wr_awlen), .awvalid_o(wr_awvalid),
+    .awready_i(M_AXI_AWREADY && !map_sel), .wdata_o(wr_wdata), .wstrb_o(wr_wstrb),
+    .wvalid_o(wr_wvalid), .wlast_o(wr_wlast), .wready_i(M_AXI_WREADY && !map_sel),
+    .bvalid_i(M_AXI_BVALID && !map_sel), .bresp_i(M_AXI_BRESP), .bready_o(wr_bready)
+  );
+  bert_map u_map (
+    .clk_i(clk), .rst_ni(rst_n), .load_i(map_start && map_load_cmd),
+    .load_target_i(rs2_i[1:0]), .run_i(map_start && map_run_cmd),
+    .src_i(rs1_i), .dst_i(rs2_i), .count_i(map_count_q), .mode_i(map_mode_q),
+    .b_const_en_i(map_b_const_en_q), .b_const_i(map_b_const_q),
+    .a_offset_i(a_offset_q), .b_offset_i(b_offset_q), .out_offset_i(out_offset_q),
+    .multiplier_i(multiplier_q), .shift_i(shift_q), .min_i(min_q), .max_i(max_q),
+    .done_o(map_done), .error_o(map_error), .sum_o(map_sum),
+    .araddr_o(map_araddr), .arlen_o(map_arlen), .arvalid_o(map_arvalid),
+    .arready_i(M_AXI_ARREADY && map_sel), .rdata_i(M_AXI_RDATA), .rresp_i(M_AXI_RRESP),
+    .rvalid_i(M_AXI_RVALID && map_sel), .rlast_i(M_AXI_RLAST), .rready_o(map_rready),
+    .awaddr_o(map_awaddr), .awlen_o(map_awlen), .awvalid_o(map_awvalid),
+    .awready_i(M_AXI_AWREADY && map_sel), .wdata_o(map_wdata), .wstrb_o(map_wstrb),
+    .wvalid_o(map_wvalid), .wlast_o(map_wlast), .wready_i(M_AXI_WREADY && map_sel),
+    .bvalid_i(M_AXI_BVALID && map_sel), .bresp_i(M_AXI_BRESP), .bready_o(map_bready)
   );
 
   always @* begin
@@ -164,8 +244,10 @@ module NPU (
       Idle: if (NPU_start) begin
         if (matrix_cmd && valid_shape) state_d = bias_q != 0 ? BiasStart : LoadFirst;
         else if (copy_cmd && valid_copy) state_d = CopyStart;
+        else if (map_start) state_d = MapWait;
         else state_d = Finish;
       end
+      MapWait: if (map_done) state_d = Finish;
       BiasStart: state_d = BiasWait;
       BiasWait: if (rd_done) state_d = rd_error ? Finish : LoadFirst;
       LoadFirst: state_d = WaitFirst;
@@ -246,6 +328,11 @@ module NPU (
       copy_src_q <= 0;
       copy_stride_q <= 0;
       copy_rows_q <= 0;
+      panels_q <= 0;
+      map_count_q <= 0;
+      map_mode_q <= 0;
+      map_b_const_en_q <= 0;
+      map_b_const_q <= 0;
     end else begin
       state_q <= state_d;
       NPU_done <= state_q == Finish;
@@ -278,8 +365,9 @@ module NPU (
               min_q <= rs2_i[7:0];
               max_q <= rs2_i[23:16];
             end
-            5: begin
-              if (!valid_shape) NPU_out <= 1;
+            5, 10: begin
+              if (!valid_shape || (packed_cmd && !valid_packed)) NPU_out <= 1;
+              panels_q <= packed_cmd;
               last_m_q <= rs1_i[5:0] - 1'b1;
               last_n_q <= rs2_i[5:0] - 1'b1;
               copy_q <= 0;
@@ -300,10 +388,19 @@ module NPU (
               copy_rows_q <= rs1_i[15:0];
               copy_stride_q <= rs2_i;
             end
+            7: begin
+              map_count_q <= rs1_i[10:0];
+              map_mode_q <= rs1_i[17:16];
+              map_b_const_en_q <= rs1_i[18];
+              map_b_const_q <= rs1_i[31:24];
+            end
+            8, 9: if (!map_valid) NPU_out <= 1;
+            11: NPU_out <= {{13{map_sum[18]}}, map_sum};
             default: NPU_out <= 1;
           endcase
         end else NPU_out <= 1;
       end
+      if (state_q == MapWait && map_done && map_error) NPU_out <= 4;
       if (state_q == Compute && has_next) begin
         load_k_q <= k_q + 16'd64;
         load_page_q <= !page_q;
