@@ -26,6 +26,13 @@ import upload  # noqa: E402  (the platform's own uploader)
 RUN_TIMEOUT_S = 900
 
 
+def stop_hardware_manager(signal="-9"):
+    """Stop the JTAG side of Vivado only: hw_server and the Vivado instances
+    running program.tcl or the upload server. A synthesis run is left alone."""
+    for pattern in ("hw_server", "program.tcl", "vivado_jtag_server.tcl"):
+        subprocess.run(["pkill", signal, "-f", pattern], stderr=subprocess.DEVNULL)
+
+
 def pump(ser, captured, until, timeout):
     """Echo serial output until `until` shows up in what was captured since `captured` started."""
     deadline = time.time() + timeout
@@ -49,6 +56,7 @@ def main():
         sys.argv.remove("--selftest")
     bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(PLATFORM, "build/sw/main.bin")
     bit_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(PLATFORM, "build/out.bit")
+    bin_path, bit_path = os.path.abspath(bin_path), os.path.abspath(bit_path)
     port = upload.find_port()
     if not port:
         sys.exit(">> [ERROR] No USB serial port found.")
@@ -59,13 +67,14 @@ def main():
     with serial.Serial(port, 115200, timeout=0.1) as ser:
         ser.reset_input_buffer()
         print(f">> Listening on {port}; programming {bit_path} ...", flush=True)
-        subprocess.run(["killall", "-9", "vivado", "hw_server"], stderr=subprocess.DEVNULL)
+        stop_hardware_manager()
         result = subprocess.run(
             ["vivado", "-mode", "batch", "-source", os.path.join(PLATFORM, "hw/program.tcl"),
              "-notrace", "-nolog", "-nojournal", "-tclargs", bit_path],
             cwd=os.path.join(PLATFORM, "build"), capture_output=True, text=True)
         if result.returncode != 0:
             print(result.stdout[-3000:])
+            print(result.stderr[-3000:])
             sys.exit(">> [ERROR] FPGA programming failed.")
         pump(ser, "", "SYNC", 30)
         print("\n>> Bootloader is up; uploading firmware ...", flush=True)
@@ -98,7 +107,7 @@ def main():
         if ser.in_waiting:
             sys.stdout.write(ser.read(ser.in_waiting).decode("utf-8", "replace"))
         print(f"\n>> Board run finished ({time.time() - start:.0f} s wall clock for the 't' entry).")
-    subprocess.run(["killall", "vivado", "hw_server"], stderr=subprocess.DEVNULL)
+    stop_hardware_manager("-TERM")
 
 
 if __name__ == "__main__":

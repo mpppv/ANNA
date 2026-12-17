@@ -176,6 +176,50 @@ void RunPackedTiles(const tflite::FullyConnectedParams& p, int rows, int cols,
   }
 }
 
+// Activations of the last packing, for ReusePackedInput().
+BERT_ZEROED const int8_t* packed_source;
+BERT_ZEROED int packed_rows, packed_depth, packed_offset;
+BERT_ZEROED bool packed_reuse_allowed;
+BERT_ZEROED bool cpu_wrote_panels;
+
+// Lays `rows` x `depth` activations out in activation_panels. With whole
+// 64-byte chunks the NPU's row copy does it (one command per chunk of a 64-row
+// tile); otherwise the CPU does, padding the last chunk.
+void PackActivations(const int8_t* a, int rows, int depth, int32_t offset) {
+  if (packed_reuse_allowed && packed_source == a && packed_rows >= rows &&
+      packed_depth == depth && packed_offset == offset) {
+    packed_reuse_allowed = false;
+    return;  // already there (same input as the previous FULLY_CONNECTED)
+  }
+  packed_reuse_allowed = false;
+  packed_source = nullptr;
+  const int chunks = (depth + kTile - 1) / kTile;
+  if (depth % kTile == 0 && depth <= 65535) {
+    // The CPU's dirty lines must reach memory before the DMA reads them; if the
+    // CPU ever wrote the panels itself, drop those lines from its cache too.
+    PrepareDma(activation_panels, cpu_wrote_panels
+                                      ? size_t((rows + kTile - 1) / kTile) *
+                                            chunks * kPanel
+                                      : 0);
+    cpu_wrote_panels = false;
+    for (int m = 0; m < rows; m += kTile) {
+      const int tile_rows = rows - m < kTile ? rows - m : kTile;
+      for (int k = 0; k < chunks; ++k) {
+        cfu_op6(0, a + m * depth + k * kTile,
+                activation_panels + ((m / kTile) * chunks + k) * kPanel);
+        Check(cfu_op6(6, tile_rows, depth));
+      }
+    }
+  } else {
+    PackPanels(a, rows, depth, int8_t(-offset), activation_panels);
+    cpu_wrote_panels = true;
+  }
+  packed_source = a;
+  packed_rows = rows;
+  packed_depth = depth;
+  packed_offset = offset;
+}
+
 bool CanPack(const PackedWeights* packed, const tflite::FullyConnectedParams& p,
              int rows, int depth) {
   const int chunks = (depth + kTile - 1) / kTile;
@@ -184,6 +228,8 @@ bool CanPack(const PackedWeights* packed, const tflite::FullyConnectedParams& p,
          p.input_offset >= -127 && p.input_offset <= 128;
 }
 }  // namespace
+
+void ReusePackedInput() { packed_reuse_allowed = true; }
 
 bool MatrixToPanels(const tflite::FullyConnectedParams& p, int rows, int cols,
                     int depth, const int8_t* a, const int8_t* b,
@@ -195,7 +241,7 @@ bool MatrixToPanels(const tflite::FullyConnectedParams& p, int rows, int cols,
     return false;
   }
   Trace('O');
-  PackPanels(a, rows, depth, int8_t(-p.input_offset), activation_panels);
+  PackActivations(a, rows, depth, p.input_offset);
   pack_cycles += perf_get_mcycle64() - start;
   // The CPU never touches output_panels, so only its dirty data needs care.
   PrepareDma(output_panels, 0);
@@ -234,7 +280,7 @@ void Matrix(const tflite::FullyConnectedParams& p, int rows, int cols, int depth
     Trace('P');
     const int8_t* a_panels = output_panels;
     if (!in_panels) {
-      PackPanels(a, rows, depth, int8_t(-p.input_offset), activation_panels);
+      PackActivations(a, rows, depth, p.input_offset);
       a_panels = activation_panels;
     }
     pack_cycles += perf_get_mcycle64() - start;

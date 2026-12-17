@@ -64,6 +64,11 @@ bool MatrixToPanels(const tflite::FullyConnectedParams& params, int rows,
                     int cols, int depth, const int8_t* a, const int8_t* b,
                     const int32_t* bias, const int8_t* tensor);
 
+// The next Matrix()/MatrixToPanels() call may reuse the activation panels
+// packed by the previous call when its input is the same tensor: Q, K and V of
+// a layer read the same input. Applies to exactly one call.
+void ReusePackedInput();
+
 bool TransposeHeads(int outer, int middle, int inner, int bytes,
                     const int8_t* src, int8_t* dst);
 void ResetMetrics();

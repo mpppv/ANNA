@@ -43,6 +43,10 @@ struct Plan {
   // Tensor whose rows are all equal; only its first row is stored. The next
   // element-wise op reads it as one vector shared by every row.
   const int8_t* shared_row;
+  // Outputs of the skipped Q and K projections of a constant layer.
+  const int8_t* dead_outputs[2];
+  // Input of this layer's Q/K/V projections, for packing it once.
+  const int8_t* layer_input;
   int8_t row[kMaxSequence];
 };
 extern Plan g_plan;
@@ -65,6 +69,14 @@ void PlanFullyConnected(const tflite::FullyConnectedParams& params, int rows,
 int PlanBatchMatMul(int rows, int cols, int depth);
 void PlanUniformMatMul(const tflite::FullyConnectedParams& params, int rows,
                        int cols, int depth, const int8_t* b, int8_t* c);
+// True for the output of a skipped Q/K projection, which nobody reads.
+bool PlanIsDead(const void* tensor);
+
+// True between a constant layer's Q projection and its SOFTMAX: the one
+// BATCH_MATMUL in that window (Q.K^T) is skipped, so its operands need no
+// preparation.
+bool PlanScoresDead();
+
 [[noreturn]] void PlanFatal(const char* what);
 }  // namespace bert
 #endif

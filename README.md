@@ -15,8 +15,8 @@
 | Part | Where | How |
 |---|---|---|
 | FULLY_CONNECTED, BATCH_MATMUL | NPU (`Platform/hw/srcs/NPU.v`, `bert_*.v`) | 64x64-tile int8 matrix engine, 4x4 processing elements with 4 MACs each, requantization in hardware, AXI burst DMA for operands and results |
-| FULLY_CONNECTED operand loading | NPU (`bert_packed_loader.v`) + CPU | Weights (once, in Prepare) and activations are laid out as contiguous 4 KB panels, so a panel is read with bursts of up to 256 beats instead of one 16-beat burst per row |
-| ADD, SUB, MUL, SQUARED_DIFFERENCE | NPU (`bert_map.v`) | Element-wise engine: table lookup or 9x9 multiply, the same double-rounding requantization, long read/write bursts; also reports each row's sum |
+| FULLY_CONNECTED operand loading | NPU (`bert_packed_loader.v`) | Weights (once, in Prepare, by the CPU) and activations (per call, by the NPU's row-copy DMA) are laid out as contiguous 4 KB panels, so a panel is read with bursts of up to 256 beats instead of one 16-beat burst per row. Q, K and V of a layer share one packed input |
+| ADD, SUB, MUL, SQUARED_DIFFERENCE | NPU (`bert_map.v`) | Element-wise engine, four bytes per cycle (four lanes, each with its own copy of the lookup tables): table lookup or 9x9 multiply, the same double-rounding requantization, long read/write bursts; also reports each row's sum |
 | MEAN | CPU, using the row sums reported by the NPU | |
 | TRANSPOSE of the attention heads | NPU | DMA row copy |
 | SOFTMAX, RSQRT, remaining element-wise cases | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast paths for the int8 reference kernels (lookup tables, a single-add form of the requantization, reuse of repeated rows and values) |
@@ -61,12 +61,12 @@ FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; i
 
 ### Results on the Arty A7-100T (65 MHz)
 
-Post-route timing: WNS +0.354 ns, WHS +0.013 ns. NPU utilization: 5707 LUTs, 2563 FFs, 29 RAMB18, 89 DSP48.
+Post-route timing: WNS +0.476 ns, WHS +0.006 ns (the worst hold path is in the platform itself, not in the CPU/NPU clock domain, whose hold slack is +0.085 ns). NPU utilization: 7634 LUTs, 3525 FFs, 34 RAMB18, 104 DSP48.
 
 | | Cycles per inference | Time per inference |
 |---|---|---|
 | Provided software-only reference (from the spec) | about 52.6e9 | about 810 s |
-| This design, public test cases | about 1.17e8 | about 1.8 s |
+| This design, public test cases | about 1.01e8 | about 1.55 s |
 
 All five public test cases pass. The cycle count varies slightly with the input (reuse of repeated rows in the CPU kernels).
 

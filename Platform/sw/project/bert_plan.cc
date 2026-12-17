@@ -41,6 +41,14 @@ bool PlanIsScores(const tflite::RuntimeShape& shape) {
          shape.Dims(2) == t && shape.Dims(3) == t;
 }
 
+bool PlanScoresDead() { return PlanEnabled() && g_plan.dead_scores; }
+
+bool PlanIsDead(const void* tensor) {
+  const Plan& p = g_plan;
+  return PlanEnabled() && p.dead_scores && tensor != nullptr &&
+         (tensor == p.dead_outputs[0] || tensor == p.dead_outputs[1]);
+}
+
 int PlanRows(int rows) {
   return g_plan.tail && rows == g_plan.sequence ? 1 : rows;
 }
@@ -81,8 +89,18 @@ void PlanFullyConnected(const tflite::FullyConnectedParams& params, int rows,
     p.matmuls = 0;
     p.row_valid = p.uniform = p.identical_rows = false;
     p.dead_scores = constant;
+    p.dead_outputs[0] = p.dead_outputs[1] = nullptr;
+    p.layer_input = nullptr;
   }
-  if (p.dead_scores && (role == kQuery || role == kKey)) return;
+  if (p.dead_scores && (role == kQuery || role == kKey)) {
+    p.dead_outputs[role] = y;  // never read: the RESHAPE copying it is skipped
+    return;
+  }
+  // Q, K and V read the same input; pack it once.
+  if ((role == kKey || role == kValue) && x == p.layer_input) {
+    ReusePackedInput();
+  }
+  if (role <= kValue) p.layer_input = x;
 
   int compute = rows;
   p.shared_row = nullptr;

@@ -26,6 +26,7 @@ bool MatrixToPanels(const tflite::FullyConnectedParams&, int, int, int,
                     const int8_t*, const int8_t*, const int32_t*, const int8_t*) {
   return false;
 }
+void ReusePackedInput() {}
 bool MapEnabled() { return false; }
 void MapBegin(const MapOp&, int8_t*, size_t) {}
 void MapSetup(int, const int8_t*) {}
