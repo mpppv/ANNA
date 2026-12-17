@@ -23,6 +23,21 @@ Every decision below is taken from the model's constants and graph structure, ne
 1. **Constant attention scores.** In 6 of the 8 layers the scalar MUL that rescales the attention scores maps all 256 possible int8 inputs to the same value. For those layers the Q and K projections, their transposes and Q.K^T are skipped, the mask/bias ADDs and the SOFTMAX are evaluated for a single row, and because every query row of every head then has the same probabilities, P.V is computed for one row and copied.
 2. **[CLS] only after the last attention.** The graph reads only token 0 of the last layer (STRIDED_SLICE before the pooler), so the row-wise ops after the last layer's attention process one row.
 
+#### Effect of the skipping (emulator)
+
+Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time.
+
+| Per inference | Without skipping | With skipping | Reduction |
+|---|---|---|---|
+| CPU instructions | 23.88 M | 13.47 M | -44% (1.77x) |
+| NPU MACs | 3.27 G | 2.33 G | -29% |
+| NPU matrix tiles | 1545 | 1025 | -34% |
+| NPU transposes | 32 | 20 | -38% |
+| NPU element-wise DMA | 10.6 MB | 7.9 MB | -25% |
+| Golden test | 5/5 PASS | 5/5 PASS | outputs identical |
+
+FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; in the constant layers the skipped calls return before starting the NPU.
+
 ### Custom memory layout
 
 **This design uses a custom memory layout for the FULLY_CONNECTED weights.** The model architecture and the `.tflite` file are unchanged (the provided `bert_medium_int8.tflite` and its converted header are used as is), so no modified model file is uploaded. Instead, the weights are repacked once at start-up, during Prepare (`AllocateTensors`), into the panel order described below. This happens before, and outside, the timed `Invoke()`; it depends only on the model's constant weights, never on input data, and does not change any value.
