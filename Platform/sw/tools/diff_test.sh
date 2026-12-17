@@ -1,8 +1,9 @@
 #!/bin/bash
 # Differential test in the emulator: for each seed, generate five synthetic
-# inputs (random token ids; padded, full-length, all-zero and non-prefix
-# masks) and check that the default build prints exactly the same outputs as
-# a build of the TFLM reference kernels without shortcuts (-DBERT_REFERENCE_OPS).
+# inputs (random token ids; masks of length 1, 125, random 2-124, random
+# 40-110 with padded ids, and one random non-prefix mask) and check that the
+# default build prints exactly the same outputs as a build of the TFLM
+# reference kernels without shortcuts (-DBERT_REFERENCE_OPS).
 #   diff_test.sh 1 2 3
 # Leaves build/sw holding a test build: run `make sw_build` afterwards.
 cd "$(dirname "$0")/.."
