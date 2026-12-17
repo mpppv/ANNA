@@ -15,6 +15,26 @@
 #define TEXT_WORDS 0x80000u
 static uint8_t* mem;
 static uint32_t x[32], pc;
+static uint8_t* shadow;         // 1 bit per byte: initialized (in the image or stored to)
+static int track_uninit;        // RVEMU_UNINIT=1: report loads of never-written bytes
+static uint32_t uninit_pcs[64], uninit_addrs[64], uninit_counts[64];
+static int n_uninit_pcs;
+static inline void mark(uint32_t a, uint32_t n) {
+  if (!track_uninit) return;
+  for (uint32_t i = 0; i < n; i++) { uint32_t o = a - BASE + i; shadow[o >> 3] |= 1u << (o & 7); }
+}
+static inline void check(uint32_t a, uint32_t n) {
+  if (!track_uninit || a < BASE) return;
+  for (uint32_t i = 0; i < n; i++) {
+    uint32_t o = a - BASE + i;
+    if (!(shadow[o >> 3] & (1u << (o & 7)))) {
+      int k;
+      for (k = 0; k < n_uninit_pcs; k++) if (uninit_pcs[k] == pc) { uninit_counts[k]++; return; }
+      if (n_uninit_pcs < 64) { uninit_pcs[k] = pc; uninit_addrs[k] = a; uninit_counts[k] = 1; n_uninit_pcs++; }
+      return;
+    }
+  }
+}
 static uint64_t icount;
 static const char* input = "";
 static uint32_t* hist;
@@ -53,6 +73,8 @@ static void finish(void) {
           (unsigned long long)npu_macs, (unsigned long long)npu_rows_out, (unsigned long long)npu_copy_rows);
   fprintf(stderr, "[emu] map loads=%llu runs=%llu bytes=%llu packed tiles=%llu\n", (unsigned long long)map_loads,
           (unsigned long long)map_runs, (unsigned long long)map_bytes, (unsigned long long)npu_packed_tiles);
+  for (int k = 0; k < n_uninit_pcs; k++)
+    fprintf(stderr, "[emu] UNINIT load pc=%08x first addr=%08x count=%u\n", uninit_pcs[k], uninit_addrs[k], uninit_counts[k]);
   if (hist_path) {
     FILE* f = fopen(hist_path, "w");
     for (uint32_t i = 0; i < TEXT_WORDS; i++)
@@ -139,6 +161,7 @@ static uint32_t npu_cmd(uint32_t f3, uint32_t f7, uint32_t rs1, uint32_t rs2) {
           if (v < npu.min) v = npu.min;
           if (v > npu.max) v = npu.max;
           out[j] = (uint8_t)v;
+          mark(npu.c + i * npu.dst_stride + j, 1);
         }
       }
       return 0;
@@ -147,7 +170,7 @@ static uint32_t npu_cmd(uint32_t f3, uint32_t f7, uint32_t rs1, uint32_t rs2) {
       uint32_t rows = rs1, stride = rs2;
       if (rows == 0 || rows > 65535) return 1;
       npu_copy_rows += rows;
-      for (uint32_t r = 0; r < rows; r++) memmove(P(npu.b + r * 64, 64), P(npu.a + r * stride, 64), 64);
+      for (uint32_t r = 0; r < rows; r++) { memmove(P(npu.b + r * 64, 64), P(npu.a + r * stride, 64), 64); mark(npu.b + r * 64, 64); }
       return 0;
     }
     case 10: {
@@ -174,6 +197,7 @@ static uint32_t npu_cmd(uint32_t f3, uint32_t f7, uint32_t rs1, uint32_t rs2) {
           if (v < npu.min) v = npu.min;
           if (v > npu.max) v = npu.max;
           out[j] = (uint8_t)v;
+          mark(npu.c + i * npu.dst_stride + j, 1);
         }
       }
       return 0;
@@ -209,6 +233,7 @@ static uint32_t npu_cmd(uint32_t f3, uint32_t f7, uint32_t rs1, uint32_t rs2) {
         out[i] = (int8_t)v;
       }
       memcpy(P(rs2, map.count), out, map.count);
+      mark(rs2, map.count);
       map.sum = 0;
       for (uint32_t i = 0; i < map.count; i++) map.sum += out[i];
       return 0;
@@ -231,10 +256,16 @@ int main(int argc, char** argv) {
   // Real DDR is not zero at power-up: fill everything the image does not cover
   // with a pattern so that code relying on uncleared memory misbehaves here too.
   for (size_t i = (n + 3) & ~(size_t)3; i < MEMSZ; i += 4) {
-    uint32_t junk = 0xa5c3f00du ^ (uint32_t)(i * 2654435761u);
+    uint32_t junk = getenv("RVEMU_JUNK") ? (uint32_t)strtoul(getenv("RVEMU_JUNK"), 0, 0)
+                                         : 0xa5c3f00du ^ (uint32_t)(i * 2654435761u);
     memcpy(mem + i, &junk, 4);
   }
   fprintf(stderr, "[emu] loaded %zu bytes\n", n);
+  track_uninit = getenv("RVEMU_UNINIT") != 0;
+  if (track_uninit) {
+    shadow = calloc(MEMSZ / 8, 1);
+    for (size_t i = 0; i < n; i++) shadow[i >> 3] |= 1u << (i & 7);
+  }
   pc = BASE;
   for (;;) {
     uint32_t off = pc - BASE;
@@ -268,11 +299,11 @@ int main(int argc, char** argv) {
         uint32_t ad = a + ((int32_t)in >> 20);
         n_load++;
         switch (f3) {
-          case 0: r = ad < BASE ? mmio_read(ad) : (uint32_t)(int32_t)(int8_t)*P(ad, 1); break;
-          case 4: r = ad < BASE ? mmio_read(ad) : *P(ad, 1); break;
-          case 1: { int16_t v; if (ad & 1) misaligned(ad); memcpy(&v, P(ad, 2), 2); r = (uint32_t)(int32_t)v; break; }
-          case 5: { uint16_t v; if (ad & 1) misaligned(ad); memcpy(&v, P(ad, 2), 2); r = v; break; }
-          case 2: if (ad & 3) misaligned(ad); r = ld32(ad); break;
+          case 0: check(ad, 1); r = ad < BASE ? mmio_read(ad) : (uint32_t)(int32_t)(int8_t)*P(ad, 1); break;
+          case 4: check(ad, 1); r = ad < BASE ? mmio_read(ad) : *P(ad, 1); break;
+          case 1: { int16_t v; check(ad, 2); if (ad & 1) misaligned(ad); memcpy(&v, P(ad, 2), 2); r = (uint32_t)(int32_t)v; break; }
+          case 5: { uint16_t v; check(ad, 2); if (ad & 1) misaligned(ad); memcpy(&v, P(ad, 2), 2); r = v; break; }
+          case 2: check(ad, 4); if (ad & 3) misaligned(ad); r = ld32(ad); break;
           default: die("bad load");
         }
         break; }
@@ -280,9 +311,9 @@ int main(int argc, char** argv) {
         uint32_t ad = a + (((int32_t)(in & 0xfe000000) >> 20) | ((in >> 7) & 31));
         n_store++;
         switch (f3) {
-          case 0: if (ad < BASE) mmio_write(ad, b); else *P(ad, 1) = (uint8_t)b; break;
-          case 1: { uint16_t v = (uint16_t)b; if (ad & 1) misaligned(ad); memcpy(P(ad, 2), &v, 2); break; }
-          case 2: if (ad & 3) misaligned(ad); st32(ad, b); break;
+          case 0: if (ad < BASE) mmio_write(ad, b); else { *P(ad, 1) = (uint8_t)b; mark(ad, 1); } break;
+          case 1: { uint16_t v = (uint16_t)b; if (ad & 1) misaligned(ad); memcpy(P(ad, 2), &v, 2); mark(ad, 2); break; }
+          case 2: if (ad & 3) misaligned(ad); st32(ad, b); if (ad >= BASE) mark(ad, 4); break;
           default: die("bad store");
         }
         wr = 0; break; }

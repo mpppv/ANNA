@@ -1,5 +1,13 @@
 # Final Project: BERT-Medium Accelerator
 
+## Team and Contributions
+
+| Member | GitHub | Contributions |
+|---|---|---|
+| Henry | henrynctu-alt | NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
+| Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
+| mpppv | mpppv | _To be filled in_ |
+
 ## Additional Comment
 
 ### What is accelerated
@@ -76,10 +84,13 @@ All five public test cases pass. The cycle count varies slightly with the input 
 - Lab menu entry `n` (NPU self-test, `Platform/sw/project/npu_selftest.cc`): runs every NPU command and the kernel paths built on them on pseudo-random data on the board and compares with a CPU reference.
 - `Platform/hw/sim/run_sim.sh`: RTL simulation of `NPU.v` (Icarus Verilog) against a Python reference model, with an AXI memory model that randomizes latency and back-pressure.
 - `Platform/sw/tools/run_host_test.sh`: randomized bit-exactness test of the CPU kernels against the TFLM reference kernels on the host.
-- `Platform/sw/tools/run_emu.sh`: runs `build/sw/main.bin` in an RV32IM instruction-level emulator with a behavioural NPU model (no board needed). Memory outside the image starts as garbage and misaligned accesses are reported, as on the board.
+- `Platform/sw/tools/run_emu.sh`: runs `build/sw/main.bin` in an RV32IM instruction-level emulator with a behavioural NPU model (no board needed). Memory outside the image starts as garbage and misaligned accesses are reported, as on the board. `RVEMU_JUNK=<word>` sets that garbage pattern; `RVEMU_UNINIT=1` lists every load from memory that was never written.
 - `Platform/sw/tools/diff_test.sh`: compares the default build against the reference-kernel build on synthetic inputs (random token ids, several mask shapes) in the emulator.
 - `Platform/sw/tools/board_run.py [--selftest]`: programs the FPGA, uploads the firmware and runs the inference (or the self-test) without keyboard interaction.
 
 ### Note on zero-initialized variables
 
-The startup code clears `.bss` only, while the compiler places zero-initialized variables of 8 bytes or less in `.sbss`, which the linker script puts after `__bss_end`. Such variables start with whatever the DDR holds at power-up. All state of this project that must start at zero is therefore placed in `.bss` explicitly (`BERT_ZEROED` in `bert_accel.h`).
+The startup code clears `.bss` only, while the compiler places zero-initialized variables of 8 bytes or less in `.sbss`, which the linker script puts after `__bss_end` (and the script has no `.init_array`, so a constructor cannot clear it either). Such variables start with whatever the DDR holds at power-up.
+
+- All state of this project that must start at zero is placed in `.bss` explicitly (`BERT_ZEROED` in `bert_accel.h`).
+- The C library's and TFLM's small statics in that region (`__malloc_top_pad`, malloc statistics, `errno`, `__fdlib_version`, TFLM's error reporter pointer) are zeroed at the start of the TFLM menu entry (`ClearSmallBss` in `Platform/sw/project/sbss_init.cc`). Without this, on a board whose DDR is not zero, `malloc` fails and `printf("%f")` prints `Actual=0.` followed by NUL bytes instead of the digits; the PASS/FAIL check itself is not affected.

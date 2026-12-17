@@ -6,6 +6,7 @@
 #include "model_data.h"
 #include "bert_accel.h"
 #include "bert_ops.h"
+#include "sbss_init.h"
 #include "model_io.h"
 #include "perf.h"
 #include "platform_config.h"
@@ -38,6 +39,7 @@ void print_duration(uint64_t cycles) {
 }  // namespace
 
 void tflm_run_inference(void) {
+  ClearSmallBss();
   reset_profile_state();
 
   printf("\n=== TFLM Functional Verification ===\n");
