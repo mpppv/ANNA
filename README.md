@@ -23,6 +23,14 @@ Every decision below is taken from the model's constants and graph structure, ne
 1. **Constant attention scores.** In 6 of the 8 layers the scalar MUL that rescales the attention scores maps all 256 possible int8 inputs to the same value. For those layers the Q and K projections, their transposes and Q.K^T are skipped, the mask/bias ADDs and the SOFTMAX are evaluated for a single row, and because every query row of every head then has the same probabilities, P.V is computed for one row and copied.
 2. **[CLS] only after the last attention.** The graph reads only token 0 of the last layer (STRIDED_SLICE before the pooler), so the row-wise ops after the last layer's attention process one row.
 
+### Custom memory layout
+
+**This design uses a custom memory layout for the FULLY_CONNECTED weights.** The model architecture and the `.tflite` file are unchanged (the provided `bert_medium_int8.tflite` and its converted header are used as is), so no modified model file is uploaded. Instead, the weights are repacked once at start-up, during Prepare (`AllocateTensors`), into the panel order described below. This happens before, and outside, the timed `Invoke()`; it depends only on the model's constant weights, never on input data, and does not change any value.
+
+### Build configuration
+
+`Platform/sw/project.mk` is tracked in git (it is ignored in the template), so a fresh clone builds the BERT inference with `make prog && make run` without extra setup: model `bert_medium_int8.tflite`, profile `bert_stream_fe` (prints `bert_medium_classifier`), tensor arena 8000000 bytes.
+
 ### Processing done in Prepare (AllocateTensors)
 
 - `FULLY_CONNECTED` Prepare copies each constant weight tensor into the panel order the NPU loads (`bert::PackWeights`): 64 rows x 64 bytes per panel, one panel per 64 output channels and 64 bytes of depth. The copies (about 24 MB) live in a static pool in `.bss`; the values are unchanged.
