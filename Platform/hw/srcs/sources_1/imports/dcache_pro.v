@@ -75,7 +75,6 @@ module dcache_pro(
 	reg dty_i;
 	wire dty_0,dty_1;
     reg [17:0]cache_tag_i;
-    reg [8:0]cache_idx_i;
     reg [2:0]cache_ofs_i; 
 	reg [3:0]cache_mask;
     reg [31:0]cache_cpu_data_i;
@@ -93,7 +92,6 @@ module dcache_pro(
 	// hold signal //
 	reg hold_cpu_wr;
     reg [17:0]hold_tag_i;
-    reg [8:0]hold_idx_i;
     reg [2:0]hold_word_ofs;
     reg [31:0]hold_data_i;
     reg [3:0]hold_mask;
@@ -131,15 +129,19 @@ module dcache_pro(
 	parameter RMEND = 4;//100
 	parameter EXC = 5;  //101
 	parameter RECOMP = 6;//110  // Recompare when miss
-	parameter CL_SCAN = 7;      // fence.i walk: look for a dirty way at walk_idx
+	parameter CL_SCAN = 7;      // fence.i walk: look for a dirty way at saved_idx
 	parameter CL_WM = 8;        // fence.i walk: write that line to memory
 	parameter CL_WMEND = 9;     // fence.i walk: wait for the write response, then clear dirty
 	parameter CL_DONE = 10;     // fence.i walk: all 512 sets clean
 
-    reg [3:0]cs, ns;
+    (* fsm_encoding = "one_hot" *) reg [3:0] cs, ns;
+
+    // A miss/maintenance request and a fence.i walk never overlap.
+    // Reuse one register so the RAM address needs only a 2:1 mux.
+    reg [8:0] saved_idx;
+    wire [8:0] cache_idx_i = (cs == IDLE) ? idx_i : saved_idx;
 
 	// fence.i whole-cache writeback walk state
-	reg [8:0]walk_idx;
 	reg walk_way;
 	reg [17:0]walk_tag;
 	wire walk_dty0 = vld_0 & dty_0;
@@ -148,19 +150,19 @@ module dcache_pro(
 
 	always@(posedge clk or negedge rst_n)begin
 		if(!rst_n)begin
-			walk_idx <= 0;
+			saved_idx <= 0;
 			walk_way <= 0;
 			walk_tag <= 0;
 		end
 		else if(cs == IDLE)
-			walk_idx <= 0;
+            saved_idx <= clean_all_i ? 9'd0 : idx_i;
 		else if(cs == CL_SCAN)begin
 			if(walk_dty0 | walk_dty1)begin
 				walk_way <= ~walk_dty0;
 				walk_tag <= walk_dty0 ? tag_0 : tag_1;
 			end
 			else
-				walk_idx <= walk_idx + 1;
+				saved_idx <= saved_idx + 1;
 		end
 	end
     //reg skip_wb;
@@ -172,7 +174,6 @@ module dcache_pro(
 			hold_tag1        <= 0;
 			hold_cpu_wr      <= 0;
 			hold_tag_i       <= 0;
-			hold_idx_i       <= 0;
 			hold_word_ofs	 <= 0;
 			hold_data_i      <= 0;
 			hold_flush       <= 0;
@@ -185,7 +186,6 @@ module dcache_pro(
 			hold_tag1        <= tag_1;
 			hold_cpu_wr      <=  cpu_req_wr;
             hold_tag_i       <=  tag_i;
-            hold_idx_i       <=  idx_i;
             hold_word_ofs    <=  word_ofs_i;
             hold_data_i      <=  cpu_data_i;
 			hold_flush       <=  flush_i;
@@ -244,7 +244,7 @@ module dcache_pro(
 			        end               
 			CL_SCAN:if(walk_dty0 | walk_dty1)
 						ns = CL_WM;
-					else if(walk_idx == 9'd511)
+					else if(saved_idx == 9'd511)
 						ns = CL_DONE;
 					else
 						ns = CL_SCAN;
@@ -334,56 +334,48 @@ module dcache_pro(
 	always@(*)begin
 		if(cs == IDLE)begin
 			cache_tag_i = tag_i;
-			cache_idx_i = idx_i;
 			cache_ofs_i = word_ofs_i;
 			cache_mask = mask_i;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = cpu_data_i;end
 		else if(cs == WM)begin //RO cache, tag & data
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == WMEND)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RM)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mem_data_i = rm_data;
 			cache_mask = 0;
 			cache_cpu_data_i = 0;end
 		else if(cs == RMEND)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end	
 		else if(cs == CL_SCAN || cs == CL_WM || cs == CL_WMEND)begin
 			cache_tag_i = walk_tag;
-			cache_idx_i = walk_idx;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = 0;end
 		else if(cs == RECOMP)begin
 			cache_tag_i = hold_tag_i;
-			cache_idx_i = hold_idx_i;
 			cache_ofs_i = hold_word_ofs;
 			cache_mask = hold_mask;
 			cache_mem_data_i = rm_data;
 			cache_cpu_data_i = hold_data_i;end
 		else begin
 			cache_tag_i = 0;
-			cache_idx_i = 0;
 			cache_ofs_i = 0;
 			cache_mask = 0;
 			cache_mem_data_i = rm_data;
@@ -401,23 +393,23 @@ module dcache_pro(
 	       wm_vld = 1;
 			if(hold_flush | hold_wb)begin
 			   wm_data = hold_match1 ? mem_data_o1 : mem_data_o0;
-			   //mem_addr = {hold_match1 ? tag_1 : tag_0, hold_idx_i,5'd0};
-			   mem_addr = {hold_match1 ? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
+			   //mem_addr = {hold_match1 ? tag_1 : tag_0, saved_idx,5'd0};
+			   mem_addr = {hold_match1 ? hold_tag1 : hold_tag0, saved_idx,5'd0};
 			end
 			else begin
 			   wm_data = lru ? mem_data_o1 : mem_data_o0;
-			   //mem_addr = {lru? tag_1 : tag_0, hold_idx_i,5'd0};
-			   mem_addr = {lru? hold_tag1 : hold_tag0, hold_idx_i,5'd0};
+			   //mem_addr = {lru? tag_1 : tag_0, saved_idx,5'd0};
+			   mem_addr = {lru? hold_tag1 : hold_tag0, saved_idx,5'd0};
 			end
 	   end
 	   else if(cs == CL_WM)begin
 	       wm_vld = 1;
 	       wm_data = walk_way ? mem_data_o1 : mem_data_o0;
-	       mem_addr = {walk_tag, walk_idx, 5'd0};
+	       mem_addr = {walk_tag, saved_idx, 5'd0};
 	   end
 	   else if(cs == RM)begin
 	       rm_vld = 1;
-	       mem_addr = {hold_tag_i,hold_idx_i,5'd0};
+	       mem_addr = {hold_tag_i,saved_idx,5'd0};
 	   end
     end
 

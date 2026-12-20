@@ -41,13 +41,11 @@ integer i;
 // Delay the array write by one cycle. Forward an accepted push when
 // it is already the head, including an empty push or last-entry pop/push.
 reg pending;
-reg [PTR_WIDTH-1:0] write_addr;
 reg [DATASIZE-1:0] write_data;
-assign data_o = (pending && write_addr == rd_ptr) ? write_data : ram_q[rd_ptr];
+assign data_o = (pending && wr_ptr == rd_ptr) ? write_data : ram_q[rd_ptr];
 
 
 always @(posedge clk_i) begin
-    write_addr <= wr_ptr;
     write_data <= data_i;
 end
 
@@ -67,7 +65,7 @@ always @(posedge clk_i or negedge rst_n) begin
             ram_q[i] <= 0;
         end
     end else if (pending) begin
-        ram_q[write_addr] <= write_data;
+        ram_q[wr_ptr] <= write_data;
     end
 end
 
@@ -81,8 +79,9 @@ always @(posedge clk_i or negedge rst_n) begin
 		rd_ptr <= 0;
 		count  <= 0;
 	end else begin
-        // Push
-        if (accept && push_i) begin
+        // wr_ptr names the slot for the pending write. Advance on
+        // commit, one edge after acceptance, so pop_i cannot gate it.
+        if (pending) begin
             wr_ptr <= (wr_ptr == DEPTH - 1) ? 0 : wr_ptr + 1;
         end
 

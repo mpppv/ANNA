@@ -6,7 +6,7 @@
 |---|---|---|
 | Henry | henrynctu-alt | NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
 | Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
-| mpppv | mpppv | Clock speedup to 75MHz |
+| mpppv | mpppv | Clock speedup to 80 MHz |
 
 ## Additional Comment
 
@@ -103,13 +103,24 @@ Three changes to the CPU allowed the clock to achieve 75 MHz.
 - In [EX_MEM_Reg.v](Platform/hw/srcs/sources_1/imports/EX_MEM_Reg.v), `r_plain_aligned` records whether a load or store fits in one word. In `MEM.v`, `dispatch_is_fast` now combines `reg_plain_aligned_i`, `reg_mem_cacheable_i` and `req_p`, removing the alignment check from the cache lookup path.
 - In [Backend_top.v](Platform/hw/srcs/sources_1/imports/Backend_top.v), `redirect_valid_o` now combines `redirect_flush` with `ras_candidate & ~ras_block`. This lets the CPU resolve a branch in parallel with the return address prediction while keeping the branch redirect's priority.
 
+### 80 MHz timing and verification
+
+Six further changes to the CPU allowed me to raise the clock from 75 to 80 MHz.
+
+- In [lB_queue.v](Platform/hw/srcs/sources_1/imports/lB_queue.v), `wr_ptr` now advances when `pending` commits the write. This removes the separate `write_addr` register and keeps the late D-cache hit decision off the pointer's enable path.
+- In [Register.v](Platform/hw/srcs/sources_1/imports/Register.v), `link_data_o` selects between `x1` and `x5`, the only registers used for return prediction. This shortens the half-cycle path to `id_jalr_target`.
+- In [dcache_pro.v](Platform/hw/srcs/sources_1/imports/dcache_pro.v), the state machine uses one-hot encoding. Cache misses and `fence.i` scans share `saved_idx`, so `cache_idx_i` selects between just two indices.
+- In [data_block32B.v](Platform/hw/srcs/sources_1/imports/data_block32B.v), `store_q` and `fill_q` delay BRAM writes by one cycle. The bypass forwards the bytes selected by `byte_we` immediately.
+- In [Exec.v](Platform/hw/srcs/sources_1/imports/Exec.v), `match_mem` and `match_wb` capture register-number comparisons before execution. Forwarding still gives MEM priority over WB.
+- In [ALU_top.v](Platform/hw/srcs/sources_1/imports/ALU_top.v), subtraction now computes `a - b` directly. Tying `invB` low removes conditional negation from the barrel shifter's input path.
+
 | Post-route WNS | WHS |
 |---:|---:|
-| +0.114 ns | +0.017 ns |
+| +0.215 ns | +0.015 ns |
 
 The implementation passes all self-tests and all five public inference tests. The table compares total inference cycles and time for all five samples
 
-|  | 65 MHz | 70 MHz | 75 MHz |
-|---:|---:|---:|---:|
-| Cycles | 585440083 | 589947532 | 595585315 |
-| Time (ms) | 9006 | 8427 | 7941 |
+|  | 65 MHz | 70 MHz | 75 MHz | 80 MHz |
+|---:|---:|---:|---:|---:|
+| Cycles | 585440083 | 589947532 | 595585315 | 600826121 |
+| Time (ms) | 9006 | 8427 | 7941 | 7510 |

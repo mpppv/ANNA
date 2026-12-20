@@ -10,12 +10,17 @@ module Register #(parameter sp_init = 65536) (
     input [31:0] data_i,
     
     output [31:0] rd_data1_o,
-    output [31:0] rd_data2_o
+    output [31:0] rd_data2_o,
+    output [31:0] link_data_o
 );
     reg [31:0] regs [0:31];
     
     assign rd_data1_o = regs[rs1];
     assign rd_data2_o = regs[rs2];
+
+    // Only x1 and x5 can be the base of a RAS prediction.
+    // These indices differ in bit 2. Other reads still use the full mux.
+    assign link_data_o = rs1[2] ? regs[5] : regs[1];
 
     always @(negedge clk, negedge rst_n) begin
         if(~rst_n) begin
