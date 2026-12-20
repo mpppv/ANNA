@@ -4,8 +4,8 @@
 
 | Member | GitHub | Contributions |
 |---|---|---|
-| Henry | henrynctu-alt | NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
-| Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
+| Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops and SOFTMAX; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); matrix engine widened from 4x4 to 4x8 with four requantizers and a buffered result writer (`bert_row_writer.v`); `fence.i` D-cache invalidation for DMA (`dcache_pro.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
+| Henry | henrynctu-alt | Original NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`, the last one since replaced by `bert_row_writer.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
 | mpppv | mpppv | CPU timing for 75 MHz: instruction-queue write (`lB_queue.v`), load/store alignment check (`EX_MEM_Reg.v`, `MEM.v`), branch redirect and return-address prediction (`RAS.v`, `PipelineCtrl.v`, `Backend_top.v`) |
 
 ## Additional Comment
