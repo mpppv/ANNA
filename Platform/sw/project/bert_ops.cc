@@ -976,8 +976,7 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
     if (first_computed < 0) first_computed = i;
     last_computed = i;
     int32_t max_in_row = -128;
-#pragma GCC unroll 4
-    for (int c = 0; c < depth; ++c) {
+    for (int c = 0; c < depth && max_in_row != 127; ++c) {
       if (in[c] > max_in_row) max_in_row = in[c];
     }
     int32_t sum_of_exps = 0;
@@ -1009,12 +1008,27 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
     const int64_t rounding =
         (int64_t(1) << 30) + (int64_t(1) << (30 + exponent));
     const int high_shift = exponent - 1;
+    // Within a row the result depends on the input value only, and a row has
+    // few distinct values: compute each once. Entries are (row stamp << 8) |
+    // result byte; stamps start at 1, so zeroed entries never match.
+    static uint32_t row_results[256];
+    static BERT_ZEROED uint32_t row_stamp;
+    if (++row_stamp == (1u << 24)) {
+      memset(row_results, 0, sizeof(row_results));
+      row_stamp = 1;
+    }
+    const uint32_t stamp = row_stamp;
 #pragma GCC unroll 4
     for (int c = 0; c < depth; ++c) {
-      const int64_t product =
-          int64_t(shifted_scale) * exp_q0[max_in_row - in[c]] + rounding;
-      const int32_t shifted = (int32_t(product >> 32) >> high_shift) - 128;
-      out[c] = int8_t(shifted > 127 ? 127 : shifted);
+      const int d = max_in_row - in[c];
+      uint32_t entry = row_results[d];
+      if (__builtin_expect((entry >> 8) != stamp, 0)) {
+        const int64_t product = int64_t(shifted_scale) * exp_q0[d] + rounding;
+        const int32_t shifted = (int32_t(product >> 32) >> high_shift) - 128;
+        entry = (stamp << 8) | uint8_t(shifted > 127 ? 127 : shifted);
+        row_results[d] = entry;
+      }
+      out[c] = int8_t(entry);
     }
     if (is_flat) {
       have_flat = true;
