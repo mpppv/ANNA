@@ -11,9 +11,13 @@ module bert_pe (
   genvar lane;
   generate
     for (lane = 0; lane < 4; lane = lane + 1) begin : gen_multiplier
+      // Operand registers inside the DSP: the operand RAMs are far away.
       (* use_dsp = "yes" *) reg signed [17:0] product_q;
+      reg signed [8:0] a_q, b_q;
       always @(posedge clk_i) begin
-        product_q <= $signed(a_i[lane*9 +: 9]) * $signed(b_i[lane*9 +: 9]);
+        a_q <= a_i[lane*9 +: 9];
+        b_q <= b_i[lane*9 +: 9];
+        product_q <= a_q * b_q;
       end
       assign products[lane] = product_q;
     end
