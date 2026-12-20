@@ -63,6 +63,7 @@ module EX_MEM_Reg (
     ,output [31:0] inst_o
     ,output [31:0] rb_data_o
     ,output        mem_cacheable_o
+    ,output        plain_aligned_o
 );
 
 PipelineRegister #(.WIDTH( 1)) r_pc_valid   (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(pc_valid_i),    .data_o(pc_valid_o));
@@ -81,5 +82,14 @@ PipelineRegister #(.WIDTH(32)) r_mem_dwr    (.clk(clk), .rst_n(rst_n), .clear(cl
 PipelineRegister #(.WIDTH(32)) r_inst       (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(inst_i),        .data_o(inst_o));
 PipelineRegister #(.WIDTH(32)) r_rb_data    (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(rb_data_i),     .data_o(rb_data_o));
 PipelineRegister #(.WIDTH( 1)) r_mem_cacheable (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en), .data_i(mem_cacheable_i), .data_o(mem_cacheable_o));
+
+
+wire split_half = (mem_ctrl_i[2:0] == 3'b010) && (mem_addr_i[1:0] == 2'b11);
+wire split_word = (mem_ctrl_i[2:0] == 3'b100) && (mem_addr_i[1:0] != 2'b00);
+wire plain_aligned = (mem_rd_en_i | mem_wr_en_i) & ~(split_half | split_word);
+PipelineRegister #(.WIDTH(1)) r_plain_aligned (
+    .clk(clk), .rst_n(rst_n), .clear(clear), .en(en),
+    .data_i(plain_aligned), .data_o(plain_aligned_o)
+);
 
 endmodule
