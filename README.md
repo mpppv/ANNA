@@ -19,7 +19,10 @@
 | ADD, SUB, MUL, SQUARED_DIFFERENCE | NPU (`bert_map.v`) | Element-wise engine, four bytes per cycle (four lanes, each with its own copy of the lookup tables): table lookup or 9x9 multiply, the same double-rounding requantization, long read/write bursts; also reports each row's sum |
 | MEAN | CPU, using the row sums reported by the NPU | Lookup of the output value from the row sum (table built in Prepare) instead of software floating point |
 | TRANSPOSE of the attention heads, large RESHAPE copies | NPU | DMA row copy: one row is written while the next is read |
-| SOFTMAX, RSQRT, remaining element-wise cases | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast paths for the int8 reference kernels (lookup tables, a single-add form of the requantization, reuse of repeated rows and values) |
+| SOFTMAX | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast path: the exponentials come from a table, each distinct value of a row is computed only once, and a row identical to an earlier one reuses its result |
+| RSQRT, remaining element-wise cases | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast paths for the int8 reference kernels (lookup tables, a single-add form of the requantization, reuse of repeated rows and values) |
+| Cache maintenance around the NPU's DMA | CPU D-cache (`dcache_pro.v`) | One `fence.i` writes back and invalidates the whole cache, instead of a loop over every 32-byte line. See "D-cache and DMA" below |
+| Clock | CPU pipeline | 65 to 75 MHz by shortening the CPU's critical paths. See "75 MHz timing" below |
 | Encoder-level skipping | CPU (`Platform/sw/project/bert_plan.cc`) | See "Dynamic skipping" below |
 
 All TFLM changes are in `Platform/sw/tflm_patches`; nothing under `tflite-micro/` is modified. The model file is the provided `bert_medium_int8.tflite`, unchanged. The AXI interface, block design, constraints, `build_SoC.tcl` and the linker script are unchanged; the NPU only uses its existing AXI master (bursts stay within 4 KB pages and 256 beats).
@@ -33,17 +36,17 @@ Every decision below is taken from the model's constants and graph structure, ne
 
 #### Effect of the skipping
 
-Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time; the last rows are measured on the board (Arty A7-100T, 65 MHz, before the cache change below).
+Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time; the last rows are measured on the board (Arty A7-100T, 75 MHz).
 
 | Per inference | Without skipping | With skipping | Reduction |
 |---|---|---|---|
-| CPU instructions | 11.13 M | 7.38 M | -34% |
+| CPU instructions | 8.33 M | 5.83 M | -30% |
 | NPU MACs | 3.27 G | 2.33 G | -29% |
 | NPU matrix tiles (64x128) | 837 | 505 | -40% |
 | NPU transposes | 32 | 14 | -56% |
 | NPU element-wise DMA | 10.6 MB | 7.9 MB | -25% |
-| **Board cycles** | 88.86 M | 54.71 M | -38% (1.62x) |
-| **Board time, five public cases** | 6835 ms | 4208 ms | -38% |
+| **Board cycles** | 85.01 M | 52.69 M | -38% (1.61x) |
+| **Board time, five public cases** | 5667 ms | 3512 ms | -38% |
 | Golden test | 5/5 PASS | 5/5 PASS | outputs identical |
 
 FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; in the constant layers the skipped calls return before starting the NPU.
@@ -72,6 +75,20 @@ Post-route timing: WNS +0.128 ns, WHS +0.012 ns, no failing endpoints. NPU utili
 | This design, public test cases | 5.22e7 to 5.39e7 | 0.70 to 0.72 s (3512 ms for the five) |
 
 All five public test cases pass. The cycle count varies slightly with the input (reuse of repeated rows in the CPU kernels).
+
+#### Progress
+
+Board measurements of the five public cases (total), all 5/5 PASS:
+
+| Version | Clock | Total time |
+|---|---:|---:|
+| Element-wise engine, long operand bursts and encoder-level skipping, 4x4 matrix engine | 65 MHz | 8988 ms |
+| Four-lane element-wise engine, activations packed by the NPU | 65 MHz | 7736 ms |
+| MEAN from row sums, RESHAPE copies by the NPU | 65 MHz | 7093 ms |
+| P.V from column sums of V, reuse of SOFTMAX rows | 65 MHz | 6366 ms |
+| 4x8 matrix engine, 64x128 tiles, double-buffered result writer | 65 MHz | 4208 ms |
+| `fence.i` invalidates the D-cache, SOFTMAX computes each distinct value once | 65 MHz | 3990 ms |
+| CPU critical paths shortened | 75 MHz | 3512 ms |
 
 ### D-cache and DMA
 
@@ -111,11 +128,12 @@ Three changes to the CPU allowed the clock to achieve 75 MHz.
 - In [EX_MEM_Reg.v](Platform/hw/srcs/sources_1/imports/EX_MEM_Reg.v), `r_plain_aligned` records whether a load or store fits in one word. In `MEM.v`, `dispatch_is_fast` now combines `reg_plain_aligned_i`, `reg_mem_cacheable_i` and `req_p`, removing the alignment check from the cache lookup path.
 - In [Backend_top.v](Platform/hw/srcs/sources_1/imports/Backend_top.v), `redirect_valid_o` now combines `redirect_flush` with `ras_candidate & ~ras_block`. This lets the CPU resolve a branch in parallel with the return address prediction while keeping the branch redirect's priority.
 
-Measurements of these changes on the design before the 4x8 matrix engine (WNS +0.114 ns, WHS +0.017 ns at 75 MHz), five public cases:
+The same design at both clocks, five public cases:
 
-|  | 65 MHz | 70 MHz | 75 MHz |
-|---:|---:|---:|---:|
-| Cycles | 585440083 | 589947532 | 595585315 |
-| Time (ms) | 9006 | 8427 | 7941 |
+|  | 65 MHz | 75 MHz |
+|---:|---:|---:|
+| Cycles | 259364936 | 263474732 |
+| Time (ms) | 3990 | 3512 |
+| Post-route WNS / WHS | +0.398 / +0.006 ns | +0.128 / +0.012 ns |
 
-The final design, which combines them with the 4x8 matrix engine and the cache change, is in "Results" above. The instruction queue was also compared with the original in lockstep simulation (4.5 million comparisons, no difference).
+The cycle count rises slightly because the DDR memory does not get faster with the CPU clock. The 65 MHz run used the build with counters (`-DBERT_PRINT_METRICS`). The instruction queue was also compared with the original in lockstep simulation (4.5 million comparisons, no difference).
