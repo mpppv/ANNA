@@ -64,10 +64,10 @@ module Exec(
     ,input wire fetch_invalid_i
 
     // forwarding
-    ,input [4:0]  MEM_rd_i
+    ,input [4:0]  MEM_rd_next_i
     ,input        MEM_reg_wr_en_i
     ,input [31:0] MEM_fwd_data_i
-    ,input [4:0] WB_rd_i
+    ,input [4:0] WB_rd_next_i
     ,input WB_reg_wr_en_i
     ,input [31:0] wb_data_i
 //=================================
@@ -205,15 +205,33 @@ PipelineRegister #(.WIDTH(2))  reg_bypass_sel (.clk(clk), .rst_n(rst_n), .clear(
 PipelineRegister #(.WIDTH(1))  reg_fetch_invalid (.clk(clk), .rst_n(rst_n), .clear(clear), .en(en),  .data_i(fetch_invalid_i), .data_o(fetch_invalid_o));
 
 
-// Forwarding
-wire [1:0] EX_fwd1_sel;
-wire [1:0] EX_fwd2_sel;
-ForwardUnit m_Forward(
-    .EX_rs1(rs1_o), .EX_rs2(rs2_o), .EX_rs3(rs3_o),
-    .MEM_rd(MEM_rd_i), .MEM_reg_wr_en(MEM_reg_wr_en_i),
-    .WB_rd(WB_rd_i),   .WB_reg_wr_en(WB_reg_wr_en_i),
-    .EX_fwd_sel1(EX_fwd1_sel), .EX_fwd_sel2(EX_fwd2_sel)
-);
+// Compare register numbers before the EX edge. Even when EX stalls,
+// the producer stages can advance, so refresh both matches every cycle.
+wire [4:0] next_rs1 = en ? rs1_i : rs1_o;
+wire [4:0] next_rs2 = en ? rs2_i : rs2_o;
+reg [1:0] match_mem, match_wb;
+always @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+        match_mem <= 2'b00;
+        match_wb  <= 2'b00;
+    end else if (en && clear) begin
+        // Match the source registers' bubble semantics (hold beats clear).
+        match_mem <= 2'b00;
+        match_wb  <= 2'b00;
+    end else begin
+        match_mem <= {2{MEM_rd_next_i != 0}} &
+                     {next_rs2 == MEM_rd_next_i, next_rs1 == MEM_rd_next_i};
+        match_wb  <= {2{WB_rd_next_i != 0}} &
+                     {next_rs2 == WB_rd_next_i, next_rs1 == WB_rd_next_i};
+    end
+end
+
+// Preserve ForwardUnit's priority and use the real write enables,
+// including the WB validity check and load completion.
+wire [1:0] from_mem = match_mem & {2{MEM_reg_wr_en_i}};
+wire [1:0] from_wb  = match_wb  & {2{WB_reg_wr_en_i}};
+wire [1:0] EX_fwd1_sel = from_mem[0] ? 2'd2 : from_wb[0] ? 2'd0 : 2'd1;
+wire [1:0] EX_fwd2_sel = from_mem[1] ? 2'd2 : from_wb[1] ? 2'd0 : 2'd1;
 
 wire [31:0] current_fwd_data1;
 wire [31:0] current_fwd_data2;

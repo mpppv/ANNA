@@ -4,9 +4,9 @@
 
 | Member | GitHub | Contributions |
 |---|---|---|
-| Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops and SOFTMAX; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); matrix engine widened from 4x4 to 4x8 with four requantizers and a buffered result writer (`bert_row_writer.v`); `fence.i` D-cache invalidation for DMA (`dcache_pro.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
-| Henry | henrynctu-alt | Original NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`, the last one since replaced by `bert_row_writer.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
-| mpppv | mpppv | CPU timing for 75 MHz: instruction-queue write (`lB_queue.v`), load/store alignment check (`EX_MEM_Reg.v`, `MEM.v`), branch redirect and return-address prediction (`RAS.v`, `PipelineCtrl.v`, `Backend_top.v`) |
+| Henry | henrynctu-alt | NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
+| Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
+| mpppv | mpppv | Raised the CPU clock from 65 to 80 MHz by optimising instruction queue writes (`lB_queue.v`), load/store alignment checks (`EX_MEM_Reg.v`, `MEM.v`, `Backend_top.v`), D-cache indexing and writes (`dcache_pro.v`, `data_block32B.v`, resp.), branch redirects and return prediction (`PipelineCtrl.v`, `RAS.v`, `Register.v`, `Backend_top.v`), operand forwarding (`Exec.v`, `Backend_top.v`) and ALU subtraction (`ALU_top.v`). |
 
 ## Additional Comment
 
@@ -120,15 +120,23 @@ The startup code clears `.bss` only, while the compiler places zero-initialized 
 - All state of this project that must start at zero is placed in `.bss` explicitly (`BERT_ZEROED` in `bert_accel.h`).
 - The C library's and TFLM's small statics in that region (`__malloc_top_pad`, malloc statistics, `errno`, `__fdlib_version`, TFLM's error reporter pointer) are zeroed at the start of the TFLM menu entry (`ClearSmallBss` in `Platform/sw/project/sbss_init.cc`). Without this, on a board whose DDR is not zero, `malloc` fails and `printf("%f")` prints `Actual=0.` followed by NUL bytes instead of the digits; the PASS/FAIL check itself is not affected.
 
-### 75 MHz timing and verification
+### 80 MHz timing and verification
 
-Three changes to the CPU allowed the clock to achieve 75 MHz.
+Changes to the CPU allowed the clock to achieve 80 MHz.
 
 - In [lB_queue.v](Platform/hw/srcs/sources_1/imports/lB_queue.v), the queue's write enable used to depend on the late D-cache hit decision. The new registers `pending`, `write_addr` and `write_data` delay the array write by one cycle. If the new entry is already at the head, `data_o` forwards `write_data` immediately.
 - In [EX_MEM_Reg.v](Platform/hw/srcs/sources_1/imports/EX_MEM_Reg.v), `r_plain_aligned` records whether a load or store fits in one word. In `MEM.v`, `dispatch_is_fast` now combines `reg_plain_aligned_i`, `reg_mem_cacheable_i` and `req_p`, removing the alignment check from the cache lookup path.
 - In [Backend_top.v](Platform/hw/srcs/sources_1/imports/Backend_top.v), `redirect_valid_o` now combines `redirect_flush` with `ras_candidate & ~ras_block`. This lets the CPU resolve a branch in parallel with the return address prediction while keeping the branch redirect's priority.
+- In [lB_queue.v](Platform/hw/srcs/sources_1/imports/lB_queue.v), `wr_ptr` now advances when `pending` commits the write. This removes the separate `write_addr` register and keeps the late D-cache hit decision off the pointer's enable path.
+- In [Register.v](Platform/hw/srcs/sources_1/imports/Register.v), `link_data_o` selects between `x1` and `x5`, the only registers used for return prediction. This shortens the half-cycle path to `id_jalr_target`.
+- In [dcache_pro.v](Platform/hw/srcs/sources_1/imports/dcache_pro.v), the state machine uses one-hot encoding. Cache misses and `fence.i` scans share `saved_idx`, so `cache_idx_i` selects between just two indices.
+- In [data_block32B.v](Platform/hw/srcs/sources_1/imports/data_block32B.v), `store_q` and `fill_q` delay BRAM writes by one cycle. The bypass forwards the bytes selected by `byte_we` immediately.
+- In [Exec.v](Platform/hw/srcs/sources_1/imports/Exec.v), `match_mem` and `match_wb` capture register-number comparisons before execution. Forwarding still gives MEM priority over WB.
+- In [ALU_top.v](Platform/hw/srcs/sources_1/imports/ALU_top.v), subtraction now computes `a - b` directly. Tying `invB` low removes conditional negation from the barrel shifter's input path.
 
-The same design at both clocks, five public cases:
+| Post-route WNS | WHS |
+|---:|---:|
+| +0.215 ns | +0.015 ns |
 
 |  | 65 MHz | 75 MHz |
 |---:|---:|---:|
@@ -136,4 +144,7 @@ The same design at both clocks, five public cases:
 | Time (ms) | 3990 | 3512 |
 | Post-route WNS / WHS | +0.398 / +0.006 ns | +0.128 / +0.012 ns |
 
-The cycle count rises slightly because the DDR memory does not get faster with the CPU clock. The 65 MHz run used the build with counters (`-DBERT_PRINT_METRICS`). The instruction queue was also compared with the original in lockstep simulation (4.5 million comparisons, no difference).
+|  | 65 MHz | 70 MHz | 75 MHz | 80 MHz |
+|---:|---:|---:|---:|---:|
+| Cycles | 585440083 | 589947532 | 595585315 | 600826121 |
+| Time (ms) | 9006 | 8427 | 7941 | 7510 |

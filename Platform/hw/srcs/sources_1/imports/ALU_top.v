@@ -9,7 +9,6 @@ module ALU_top(
 );
 
 reg [2:0]  Oper;
-reg        invB;
 wire [31:0] ALU_out;
 wire        Overflow;
 wire        Zero;
@@ -21,7 +20,7 @@ ALU m_ALU(
     .Cin(0),
     .Oper(Oper),
     .invA(0),
-    .invB(invB),
+    .invB(1'b0),
     .Sign(1),
 
     .Out(ALU_out),
@@ -31,7 +30,6 @@ ALU m_ALU(
 
 always @(*) begin
     Oper=3'b100;
-    invB=0;
     out = 32'h0;
     Sign = 0;
     
@@ -41,9 +39,8 @@ always @(*) begin
             out = ALU_out;
         end
         `ALU_SUB: begin
-            Oper = 3'b100; // ADD
-            invB = 1; // -B
-            out = ALU_out;
+            // Do not route conditional negation through the shift amount.
+            out = a - b;
         end
         `ALU_AND: begin
             Oper = 3'b101; // AND
@@ -74,7 +71,6 @@ always @(*) begin
         end
         `ALU_LESS_THAN_SIGNED: begin
             Oper = 3'b100; // ADD
-            invB=1; // -B
             out = {31'b0, $signed(a) < $signed(b)}; // Set result to 1 if less than
         end
         `ALU_NONE: begin
