@@ -38,6 +38,10 @@ bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
               const int* axis, int num_axis, int32_t input_zero_point,
               float input_scale, int32_t output_zero_point, float output_scale,
               int8_t* output);
+// Prepare-time: builds the lookup that replaces MEAN's float arithmetic for
+// one (quantization, row length) combination. n = elements averaged per row.
+void PrepareMean(int32_t input_zero_point, float input_scale,
+                 int32_t output_zero_point, float output_scale, int n);
 bool FastSoftmax(const tflite::SoftmaxParams& params,
                  const tflite::RuntimeShape& input_shape, const int8_t* input,
                  const tflite::RuntimeShape& output_shape, int8_t* output);

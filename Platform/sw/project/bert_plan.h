@@ -1,6 +1,7 @@
 #ifndef AAML_BERT_PLAN_H_
 #define AAML_BERT_PLAN_H_
 
+#include <stddef.h>
 #include <stdint.h>
 #include "tensorflow/lite/kernels/internal/types.h"
 
@@ -43,6 +44,19 @@ struct Plan {
   // Tensor whose rows are all equal; only its first row is stored. The next
   // element-wise op reads it as one vector shared by every row.
   const int8_t* shared_row;
+  // Outputs of the skipped Q and K projections of a constant layer.
+  const int8_t* dead_outputs[2];
+  // Input of this layer's Q/K/V projections, for packing it once.
+  const int8_t* layer_input;
+  // Uniform probabilities (every entry of row[] equal): P.V is the constant
+  // times the column sums of V, which are taken right after the V projection.
+  // Nothing then reads V itself, its RESHAPE or its TRANSPOSE.
+  bool value_summed;
+  const int8_t* value_output;      // the V projection's output
+  int value_cols, value_next;      // columns summed / consumed so far
+  // Between P.V and the attention output projection, when only row 0 of the
+  // attention result is read (all rows equal, or the tail).
+  bool one_row;
   int8_t row[kMaxSequence];
 };
 extern Plan g_plan;
@@ -65,6 +79,21 @@ void PlanFullyConnected(const tflite::FullyConnectedParams& params, int rows,
 int PlanBatchMatMul(int rows, int cols, int depth);
 void PlanUniformMatMul(const tflite::FullyConnectedParams& params, int rows,
                        int cols, int depth, const int8_t* b, int8_t* c);
+// True for the output of a skipped Q/K projection, which nobody reads.
+bool PlanIsDead(const void* tensor);
+
+// True between a constant layer's Q projection and its SOFTMAX: the one
+// BATCH_MATMUL in that window (Q.K^T) is skipped, so its operands need no
+// preparation.
+bool PlanScoresDead();
+// True while V has been replaced by its column sums: BATCH_MATMUL's operand
+// transpose and the head TRANSPOSE of V are not needed.
+bool PlanValueDead();
+// True when only the first of `rows` token rows will be read (see one_row).
+bool PlanOneRow(int rows);
+// Bytes of a RESHAPE copy that will be read.
+size_t PlanReshapeBytes(size_t bytes);
+
 [[noreturn]] void PlanFatal(const char* what);
 }  // namespace bert
 #endif

@@ -26,6 +26,9 @@ bool MatrixToPanels(const tflite::FullyConnectedParams&, int, int, int,
                     const int8_t*, const int8_t*, const int32_t*, const int8_t*) {
   return false;
 }
+void ReusePackedInput() {}
+bool CopyBytes(void*, const void*, size_t) { return false; }
+void RecordCpuTranspose(uint64_t) {}
 bool MapEnabled() { return false; }
 void MapBegin(const MapOp&, int8_t*, size_t) {}
 void MapSetup(int, const int8_t*) {}
@@ -180,6 +183,7 @@ static void TestMean(int iterations) {
     const float iscale = 0.001f * Range(1, 4000), oscale = same ? iscale : 0.001f * Range(1, 4000);
     int temp_index[5], resolved_axis[2];
     std::vector<int32_t> temp_sum(rows);
+    if (Rand() % 2) bert::PrepareMean(izp, iscale, ozp, oscale, cols);  // table path
     if (!bert::FastMean(in.data(), dims, 3, axis, 1, izp, iscale, ozp, oscale, fast.data())) { ++skipped; continue; }
     ++handled;
     if (same) {
@@ -194,6 +198,42 @@ static void TestMean(int iterations) {
   }
 }
 
+// Every possible row sum: rows built to hit chosen sums, table path vs reference.
+static void TestMeanSums(int iterations) {
+  for (int it = 0; it < iterations; ++it) {
+    const int cols = Range(1, 3) == 1 ? 512 : Range(1, 600);
+    const int rows = 128;
+    const bool same = false;
+    const int32_t izp = Range(-128, 127), ozp = Range(-128, 127);
+    const float iscale = 0.0005f * Range(1, 8000), oscale = 0.0005f * Range(1, 8000);
+    (void)same;
+    bert::PrepareMean(izp, iscale, ozp, oscale, cols);
+    int dims[3] = {1, rows, cols}, out_dims[3] = {1, rows, 1};
+    int axis[1] = {2};
+    std::vector<int8_t> in(rows * cols), fast(rows), ref(rows);
+    for (int r = 0; r < rows; ++r) {
+      // A sum spread over the whole range, then realised with valid bytes.
+      int32_t target = Range(-128 * cols, 127 * cols);
+      for (int c = 0; c < cols; ++c) {
+        const int left = cols - c - 1;
+        int32_t v = target - 0;  // greedy: keep the remainder reachable
+        int32_t lo = target - 127 * left, hi = target + 128 * left;
+        v = std::max<int32_t>(-128, std::min<int32_t>(127, std::max(lo, std::min(hi, target / (left + 1)))));
+        in[r * cols + c] = int8_t(v);
+        target -= v;
+      }
+    }
+    int temp_index[5], resolved_axis[2];
+    std::vector<int32_t> temp_sum(rows);
+    if (!bert::FastMean(in.data(), dims, 3, axis, 1, izp, iscale, ozp, oscale, fast.data())) { ++skipped; continue; }
+    ++handled;
+    reference_ops::QuantizedMeanOrSumExtraArgs<int8_t, int32_t>(
+        in.data(), izp, iscale, dims, 3, ref.data(), oscale, 0, 0, ozp, out_dims, 3, axis, 1, true,
+        temp_index, resolved_axis, temp_sum.data(), false);
+    if (memcmp(fast.data(), ref.data(), rows) != 0 && ++failures < 10) printf("FAIL MEANSUMS it=%d cols=%d\n", it, cols);
+  }
+}
+
 static void TestSoftmax(int iterations) {
   for (int it = 0; it < iterations; ++it) {
     int rows = Range(1, 60), cols = Range(1, 200);
@@ -201,6 +241,11 @@ static void TestSoftmax(int iterations) {
     std::vector<int8_t> in(rows * cols), fast(rows * cols, 1), ref(rows * cols, 2);
     Fill(in, Range(0, 2));
     if (Rand() % 3 == 0) for (int r = 0; r < rows; ++r) in[r * cols + Range(0, cols - 1)] = 127;
+    if (Rand() % 2 == 0) {  // flat rows exercise the shared flat result
+      for (int r = 0; r < rows; ++r) {
+        if (Rand() % 2) memset(in.data() + r * cols, Range(-128, 127), cols);
+      }
+    }
     if (Rand() % 2 == 0) {  // repeated rows exercise the row reuse
       for (int r = 1; r < rows; ++r) {
         if (Rand() % 2) memcpy(in.data() + r * cols, in.data() + Range(0, r - 1) * cols, cols);
@@ -225,6 +270,7 @@ int main(int argc, char** argv) {
   const int n = argc > 1 ? atoi(argv[1]) : 2000;
   for (int op = 0; op < 4; ++op) TestBinary(op, n);
   TestMean(n);
+  TestMeanSums(n / 10 + 1);
   TestSoftmax(n);
   printf("handled=%d skipped=%d failures=%d\n", handled, skipped, failures);
   return failures != 0;

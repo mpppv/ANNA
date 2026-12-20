@@ -77,20 +77,24 @@ module tb_npu;
     end
   end
 
-  // ---- write channel ----
-  reg [31:0] w_addr; reg [8:0] w_left; reg w_active; integer b_wait;
-  integer lane;
-  initial begin awready = 0; wready = 0; bvalid = 0; w_active = 0; w_left = 0; b_wait = 0; end
+  // ---- write channel: up to four bursts may be waiting for their response ----
+  reg [31:0] w_addr; reg [8:0] w_left; reg w_active;
+  integer lane, b_waiting, b_delay, max_waiting;
+  initial begin
+    awready = 0; wready = 0; bvalid = 0; w_active = 0; w_left = 0;
+    b_waiting = 0; b_delay = 0; max_waiting = 0;
+  end
   always @(posedge clk) begin
     awready <= 0;
     wready <= 0;
-    if (!w_active && !bvalid) begin
-      if (awvalid && !awready && ($random(seed) & 1)) begin
+    if (wvalid && wready && !w_active) begin $display("ERROR W data without an accepted AW"); errors = errors + 1; end
+    if (!w_active) begin
+      if (awvalid && !awready && b_waiting < 4 && ($random(seed) & 1)) begin
         awready <= 1; w_active <= 1; w_addr <= awaddr; w_left <= awlen + 9'd1;
         check_burst(awaddr, awlen);
         bursts_w = bursts_w + 1;
       end
-    end else if (w_active) begin
+    end else begin
       if (w_left != 0 && !wready && ($unsigned($random(seed)) % 4) != 0) wready <= 1;
       if (wvalid && wready) begin
         for (lane = 0; lane < 4; lane = lane + 1)
@@ -98,9 +102,27 @@ module tb_npu;
         if (wlast != (w_left == 1)) begin $display("ERROR wlast mismatch"); errors = errors + 1; end
         w_addr <= w_addr + 4; w_left <= w_left - 1; beats_w = beats_w + 1;
         wready <= 0;
-        if (w_left == 1) begin w_active <= 0; bvalid <= 1; end
+        if (w_left == 1) begin
+          w_active <= 0;
+          if (b_waiting == 0) b_delay = $unsigned($random(seed)) % (MAX_LATENCY + 1);
+          b_waiting = b_waiting + 1;
+          if (b_waiting > max_waiting) max_waiting = b_waiting;
+        end
       end
-    end else if (bvalid && bready) bvalid <= 0;
+    end
+    // Responses in order, each after a random delay.
+    if (bvalid && bready) begin
+      bvalid <= 0;
+      b_waiting = b_waiting - 1;
+      b_delay = $unsigned($random(seed)) % (MAX_LATENCY + 1);
+    end else if (!bvalid && b_waiting != 0) begin
+      if (b_delay != 0) b_delay = b_delay - 1;
+      else bvalid <= 1;
+    end
+  end
+  // The NPU must not report completion while writes are still under way.
+  always @(posedge clk) if (done && (b_waiting != 0 || w_active)) begin
+    $display("ERROR done with %0d writes outstanding", b_waiting); errors = errors + 1;
   end
 
   // ---- command driver ----
@@ -139,8 +161,8 @@ module tb_npu;
     $fclose(fd);
     repeat (4) @(posedge clk);
     $writememh({dir, "/mem_out.hex"}, mem);
-    $display("DONE commands=%0d errors=%0d read bursts=%0d beats=%0d write bursts=%0d beats=%0d time=%0t",
-             n_cmds, errors, bursts_r, beats_r, bursts_w, beats_w, $time);
+    $display("DONE commands=%0d errors=%0d maxwait=%0d read bursts=%0d beats=%0d write bursts=%0d beats=%0d time=%0t",
+             n_cmds, errors, max_waiting, bursts_r, beats_r, bursts_w, beats_w, $time);
     $finish;
   end
 endmodule

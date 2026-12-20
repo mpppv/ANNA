@@ -10,6 +10,10 @@ Run from Platform/. The serial port is opened before the FPGA is programmed so
 the bootloader's SYNC is not missed (no reset button needed).
 """
 import os
+import re
+import signal
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -24,6 +28,25 @@ sys.path.insert(0, os.path.join(PLATFORM, "sw"))
 import upload  # noqa: E402  (the platform's own uploader)
 
 RUN_TIMEOUT_S = 900
+
+
+def stop_hardware_manager():
+    """Stop the JTAG side of Vivado only: hw_server, cs_server and the Vivado
+    instances running program.tcl or the upload server. Synthesis runs, and
+    anything that merely mentions those names, are left alone."""
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            name = open(f"/proc/{pid}/comm").read().strip()
+            command = open(f"/proc/{pid}/cmdline").read()
+        except OSError:
+            continue
+        jtag_vivado = name in ("vivado", "loader") and (
+            "program.tcl" in command or "vivado_jtag_server.tcl" in command)
+        if name in ("hw_server", "cs_server") or jtag_vivado:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def pump(ser, captured, until, timeout):
@@ -49,6 +72,16 @@ def main():
         sys.argv.remove("--selftest")
     bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(PLATFORM, "build/sw/main.bin")
     bit_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(PLATFORM, "build/out.bit")
+    bin_path, bit_path = os.path.abspath(bin_path), os.path.abspath(bit_path)
+    if not selftest:
+        # diff_test.sh builds firmware with synthetic inputs and all-zero golden
+        # values: refuse anything that lacks the first public golden output.
+        header = open(os.path.join(PLATFORM, "sw/models/public_testbench.h")).read()
+        golden = header[header.index("public_golden_output"):]
+        first = float(re.search(r"=\s*\{\s*\{\s*([-+\d.eE]+)", golden).group(1))
+        with open(bin_path, "rb") as image:
+            if struct.pack("<f", first) not in image.read():
+                sys.exit(f">> [ERROR] {bin_path} does not contain the public test bench.")
     port = upload.find_port()
     if not port:
         sys.exit(">> [ERROR] No USB serial port found.")
@@ -59,19 +92,23 @@ def main():
     with serial.Serial(port, 115200, timeout=0.1) as ser:
         ser.reset_input_buffer()
         print(f">> Listening on {port}; programming {bit_path} ...", flush=True)
-        subprocess.run(["killall", "-9", "vivado", "hw_server"], stderr=subprocess.DEVNULL)
+        stop_hardware_manager()
         result = subprocess.run(
             ["vivado", "-mode", "batch", "-source", os.path.join(PLATFORM, "hw/program.tcl"),
              "-notrace", "-nolog", "-nojournal", "-tclargs", bit_path],
             cwd=os.path.join(PLATFORM, "build"), capture_output=True, text=True)
         if result.returncode != 0:
             print(result.stdout[-3000:])
+            print(result.stderr[-3000:])
             sys.exit(">> [ERROR] FPGA programming failed.")
         pump(ser, "", "SYNC", 30)
         print("\n>> Bootloader is up; uploading firmware ...", flush=True)
 
         upload.start_vivado_server()
         start = time.time()
+        # Progress arrives many times a second; a minute of silence means the
+        # JTAG link is dead (typically USB pass-through to WSL was reset).
+        socket.setdefaulttimeout(60)
         if not upload.do_upload(bin_path):
             sys.exit(">> [ERROR] Upload failed.")
         print(f">> Upload took {time.time() - start:.0f} s", flush=True)
@@ -98,7 +135,7 @@ def main():
         if ser.in_waiting:
             sys.stdout.write(ser.read(ser.in_waiting).decode("utf-8", "replace"))
         print(f"\n>> Board run finished ({time.time() - start:.0f} s wall clock for the 't' entry).")
-    subprocess.run(["killall", "vivado", "hw_server"], stderr=subprocess.DEVNULL)
+    stop_hardware_manager()
 
 
 if __name__ == "__main__":

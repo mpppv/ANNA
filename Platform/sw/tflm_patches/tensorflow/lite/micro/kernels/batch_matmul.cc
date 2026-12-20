@@ -28,6 +28,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/micro_log.h"
 #include "bert_ops.h"
+#include "bert_plan.h"
 
 namespace tflite {
 namespace {
@@ -515,7 +516,10 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
                                        : const_cast<TfLiteEvalTensor*>(lhs);
   TF_LITE_ENSURE(context, rhs_tensor != nullptr);
   TF_LITE_ENSURE(context, lhs_tensor != nullptr);
-  if (!adj_y) {
+  // Scores of a constant-attention layer are never computed (bert_plan.h).
+  // V of a layer with uniform probabilities was replaced by its column sums.
+  const bool dead = bert::PlanScoresDead() || bert::PlanValueDead();
+  if (!adj_y && !dead) {
     // TODO(b/154760341): Constant tensors should already be transposed, but
     // we transpose once if necessary for now.
     if (!(op_data->rhs_is_constant_tensor && op_data->rhs_is_transposed)) {
@@ -523,7 +527,7 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
       op_data->rhs_is_transposed = true;
     }
   }
-  if (adj_x) {
+  if (adj_x && !dead) {
     TransposeRowsColumns(*lhs, lhs_tensor);
   }
   RuntimeShape rhs_shape =

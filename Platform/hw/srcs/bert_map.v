@@ -45,8 +45,6 @@ module bert_map (
   wire [8:0] burst = {2'b0, words_q} < room ? words_q : room[8:0];
   wire [8:0] count_words = count_q[10:2] + {8'd0, |count_q[1:0]};
 
-  (* ram_style = "block" *) reg [31:0] lut_a [0:255];
-  (* ram_style = "block" *) reg [31:0] lut_b [0:255];
   (* ram_style = "block" *) reg [31:0] buf_a [0:255];
   (* ram_style = "block" *) reg [31:0] buf_b [0:255];
   reg [31:0] out_mem [0:255];
@@ -70,79 +68,92 @@ module bert_map (
   assign bready_o = state_q == WriteResponse;
   assign done_o = state_q == Done;
 
-  // ---- compute pipeline: one byte per cycle -------------------------------
-  reg [10:0] issue_q;
+  // ---- compute pipeline: one word (four bytes, four lanes) per cycle --------
+  // Each lane has its own copy of the two tables, so the four lookups of a
+  // word happen in the same cycle.
+  reg [8:0] issue_q;                 // word index
   reg [5:0] valid_q;
-  reg [9:0] idx_q [0:5];
-  reg [1:0] lane_q;
-  reg [31:0] a_word_q, b_word_q, la_q, lb_q;
-  reg signed [8:0] am_q, bm_q, am2_q, bm2_q;
-  reg signed [31:0] sum_q, sum2_q, value_q;
-  reg signed [17:0] diff_q;
-  (* use_dsp = "yes" *) reg signed [35:0] product_q;
+  reg [7:0] idx_q [0:5];             // word index through the pipeline
+  reg [3:0] lanes_q [0:5];           // which bytes of the word are in range
+  reg [31:0] a_word_q, b_word_q;
   wire issuing = state_q == Compute;
-  wire [7:0] a_byte = a_word_q[lane_q*8 +: 8];
-  wire [7:0] b_byte = b_const_en_i ? b_const_i : b_word_q[lane_q*8 +: 8];
-  wire signed [17:0] mul_a = mode_i == 2'd1 ? {{9{am2_q[8]}}, am2_q} : diff_q;
-  wire signed [17:0] mul_b = mode_i == 2'd1 ? {{9{bm2_q[8]}}, bm2_q} : diff_q;
-  wire quant_valid;
-  wire [9:0] quant_idx;
-  wire [7:0] quant_byte;
-  reg [23:0] packed_q;
-  wire last_byte = {1'b0, quant_idx} + 11'd1 == count_q;
+  wire [10:0] issue_byte = {issue_q, 2'b00};
+  wire [3:0] issue_lanes = {issue_byte + 11'd3 < count_q, issue_byte + 11'd2 < count_q,
+                            issue_byte + 11'd1 < count_q, issue_byte < count_q};
+  wire [3:0] quant_valid;
+  wire [7:0] quant_idx [0:3];
+  wire [7:0] quant_byte [0:3];
+  wire last_word = {1'b0, quant_idx[0]} + 9'd1 == count_words;
+  wire signed [9:0] lane_sum =
+      (quant_valid[0] ? $signed({{2{quant_byte[0][7]}}, quant_byte[0]}) : 10'sd0) +
+      (quant_valid[1] ? $signed({{2{quant_byte[1][7]}}, quant_byte[1]}) : 10'sd0) +
+      (quant_valid[2] ? $signed({{2{quant_byte[2][7]}}, quant_byte[2]}) : 10'sd0) +
+      (quant_valid[3] ? $signed({{2{quant_byte[3][7]}}, quant_byte[3]}) : 10'sd0);
   integer stage;
   always @(posedge clk_i) begin
-    if (take_r && target_q == LutA) lut_a[index_q] <= rdata_i;
-    if (take_r && target_q == LutB) lut_b[index_q] <= rdata_i;
     if (take_r && target_q == BufA) buf_a[index_q] <= rdata_i;
     if (take_r && target_q == BufB) buf_b[index_q] <= rdata_i;
     // stage 0 -> 1: operand words
-    a_word_q <= buf_a[issue_q[9:2]];
-    b_word_q <= buf_b[issue_q[9:2]];
-    lane_q <= issue_q[1:0];
-    idx_q[0] <= issue_q[9:0];
-    // stage 1 -> 2: table lookups and offset operands
-    la_q <= lut_a[a_byte];
-    lb_q <= lut_b[b_byte];
-    am_q <= $signed({a_byte[7], a_byte}) + a_offset_i;
-    bm_q <= $signed({b_byte[7], b_byte}) + b_offset_i;
-    // stage 2 -> 3
-    sum_q <= la_q + lb_q;
-    diff_q <= la_q[17:0] - lb_q[17:0];
-    am2_q <= am_q;
-    bm2_q <= bm_q;
-    // stage 3 -> 4
-    product_q <= mul_a * mul_b;
-    sum2_q <= sum_q;
-    // stage 4 -> 5
-    value_q <= mode_i == 2'd0 ? sum2_q : product_q[31:0];
-    for (stage = 1; stage < 5; stage = stage + 1) idx_q[stage] <= idx_q[stage-1];
+    a_word_q <= buf_a[issue_q[7:0]];
+    b_word_q <= buf_b[issue_q[7:0]];
+    idx_q[0] <= issue_q[7:0];
+    lanes_q[0] <= issuing ? issue_lanes : 4'd0;
+    for (stage = 1; stage < 5; stage = stage + 1) begin
+      idx_q[stage] <= idx_q[stage-1];
+      lanes_q[stage] <= lanes_q[stage-1];
+    end
     // requantized bytes -> output words
     if (state_q == Idle && run_i) sum_o <= 0;
-    else if (quant_valid) sum_o <= sum_o + $signed(quant_byte);
-    if (quant_valid) begin
-      case (quant_idx[1:0])
-        2'd0: packed_q[7:0] <= quant_byte;
-        2'd1: packed_q[15:8] <= quant_byte;
-        2'd2: packed_q[23:16] <= quant_byte;
-        default: ;
-      endcase
-      if (quant_idx[1:0] == 3) out_mem[quant_idx[9:2]] <= {quant_byte, packed_q};
-      else if (last_byte) begin
-        case (quant_idx[1:0])
-          2'd0: out_mem[quant_idx[9:2]] <= {24'd0, quant_byte};
-          2'd1: out_mem[quant_idx[9:2]] <= {16'd0, quant_byte, packed_q[7:0]};
-          default: out_mem[quant_idx[9:2]] <= {8'd0, quant_byte, packed_q[15:0]};
-        endcase
-      end
+    else if (quant_valid[0]) sum_o <= sum_o + {{9{lane_sum[9]}}, lane_sum};
+    if (quant_valid[0]) begin
+      out_mem[quant_idx[0]] <= {quant_valid[3] ? quant_byte[3] : 8'd0,
+                                quant_valid[2] ? quant_byte[2] : 8'd0,
+                                quant_valid[1] ? quant_byte[1] : 8'd0,
+                                quant_byte[0]};
     end
   end
-  bert_quant #(.COL_W(10)) u_quant (
-    .clk_i(clk_i), .rst_ni(rst_ni), .valid_i(valid_q[4]), .col_i(idx_q[4]),
-    .sum_i(value_q), .bias_i(32'sd0), .multiplier_i(multiplier_i),
-    .shift_i(shift_i), .offset_i(out_offset_i), .min_i(min_i), .max_i(max_i),
-    .valid_o(quant_valid), .col_o(quant_idx), .value_o(quant_byte)
-  );
+  genvar lane;
+  generate
+    for (lane = 0; lane < 4; lane = lane + 1) begin : gen_lane
+      (* ram_style = "block" *) reg [31:0] lut_a [0:255];
+      (* ram_style = "block" *) reg [31:0] lut_b [0:255];
+      reg [31:0] la_q, lb_q;
+      reg signed [8:0] am_q, bm_q, am2_q, bm2_q;
+      reg signed [31:0] sum_q, sum2_q, value_q;
+      reg signed [17:0] diff_q;
+      (* use_dsp = "yes" *) reg signed [35:0] product_q;
+      wire [7:0] a_byte = a_word_q[lane*8 +: 8];
+      wire [7:0] b_byte = b_const_en_i ? b_const_i : b_word_q[lane*8 +: 8];
+      wire signed [17:0] mul_a = mode_i == 2'd1 ? {{9{am2_q[8]}}, am2_q} : diff_q;
+      wire signed [17:0] mul_b = mode_i == 2'd1 ? {{9{bm2_q[8]}}, bm2_q} : diff_q;
+      always @(posedge clk_i) begin
+        if (take_r && target_q == LutA) lut_a[index_q] <= rdata_i;
+        if (take_r && target_q == LutB) lut_b[index_q] <= rdata_i;
+        // stage 1 -> 2: table lookups and offset operands
+        la_q <= lut_a[a_byte];
+        lb_q <= lut_b[b_byte];
+        am_q <= $signed({a_byte[7], a_byte}) + a_offset_i;
+        bm_q <= $signed({b_byte[7], b_byte}) + b_offset_i;
+        // stage 2 -> 3
+        sum_q <= la_q + lb_q;
+        diff_q <= la_q[17:0] - lb_q[17:0];
+        am2_q <= am_q;
+        bm2_q <= bm_q;
+        // stage 3 -> 4
+        product_q <= mul_a * mul_b;
+        sum2_q <= sum_q;
+        // stage 4 -> 5
+        value_q <= mode_i == 2'd0 ? sum2_q : product_q[31:0];
+      end
+      bert_quant #(.COL_W(8)) u_quant (
+        .clk_i(clk_i), .rst_ni(rst_ni), .valid_i(valid_q[4] && lanes_q[4][lane]),
+        .col_i(idx_q[4]), .sum_i(value_q), .bias_i(32'sd0),
+        .multiplier_i(multiplier_i), .shift_i(shift_i), .offset_i(out_offset_i),
+        .min_i(min_i), .max_i(max_i), .valid_o(quant_valid[lane]),
+        .col_o(quant_idx[lane]), .value_o(quant_byte[lane])
+      );
+    end
+  endgenerate
 
   // ---- control ------------------------------------------------------------
   always @* begin
@@ -154,8 +165,8 @@ module bert_map (
         if (words_q != 1) state_d = ReadAddress;
         else state_d = run_q ? Compute : Done;
       end
-      Compute: if ({1'b0, issue_q} + 12'd1 == {1'b0, count_q}) state_d = Drain;
-      Drain: if (quant_valid && last_byte) state_d = WritePlan;
+      Compute: if (issue_q + 9'd1 == count_words) state_d = Drain;
+      Drain: if (quant_valid[0] && last_word) state_d = WritePlan;
       WritePlan: state_d = WriteSend;
       WriteSend: if (!aw_pending_q && beats_q == 1 && wready_i) state_d = WriteResponse;
       WriteResponse: if (bvalid_i) state_d = words_q == 0 ? Done : WritePlan;
@@ -202,7 +213,7 @@ module bert_map (
         if (rresp_i[1] || rlast_i != (beats_q == 1)) error_o <= 1;
       end
       if (issuing) issue_q <= issue_q + 1'b1;
-      if (state_q == Drain && quant_valid && last_byte) begin
+      if (state_q == Drain && quant_valid[0] && last_word) begin
         addr_q <= dst_q;
         words_q <= count_words;
         index_q <= 0;
