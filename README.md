@@ -31,9 +31,9 @@ Every decision below is taken from the model's constants and graph structure, ne
 1. **Constant attention scores.** In 6 of the 8 layers the scalar MUL that rescales the attention scores maps all 256 possible int8 inputs to the same value. For those layers the Q and K projections, their transposes and Q.K^T are skipped, the mask/bias ADDs and the SOFTMAX are evaluated for a single row, and because every query row of every head then has the same probabilities, P.V is computed for one row. When all probabilities of that row are equal as well (checked at run time; true for this model), P.V is that constant times the column sums of V, so V is summed right after its projection instead of being reshaped, transposed and multiplied; otherwise the general path runs.
 2. **[CLS] only after the last attention.** The graph reads only token 0 of the last layer (STRIDED_SLICE before the pooler), so the row-wise ops after the last layer's attention process one row.
 
-#### Effect of the skipping (emulator)
+#### Effect of the skipping
 
-Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time.
+Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time; the last rows are measured on the board (Arty A7-100T, 65 MHz).
 
 | Per inference | Without skipping | With skipping | Reduction |
 |---|---|---|---|
@@ -42,6 +42,8 @@ Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platfo
 | NPU matrix tiles (64x128) | 837 | 505 | -40% |
 | NPU transposes | 32 | 14 | -56% |
 | NPU element-wise DMA | 10.6 MB | 7.9 MB | -25% |
+| **Board cycles** | 88.86 M | 54.71 M | -38% (1.62x) |
+| **Board time, five public cases** | 6835 ms | 4208 ms | -38% |
 | Golden test | 5/5 PASS | 5/5 PASS | outputs identical |
 
 FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; in the constant layers the skipped calls return before starting the NPU.
