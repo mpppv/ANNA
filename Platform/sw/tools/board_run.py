@@ -10,6 +10,8 @@ Run from Platform/. The serial port is opened before the FPGA is programmed so
 the bootloader's SYNC is not missed (no reset button needed).
 """
 import os
+import re
+import struct
 import subprocess
 import sys
 import time
@@ -57,6 +59,15 @@ def main():
     bin_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(PLATFORM, "build/sw/main.bin")
     bit_path = sys.argv[2] if len(sys.argv) > 2 else os.path.join(PLATFORM, "build/out.bit")
     bin_path, bit_path = os.path.abspath(bin_path), os.path.abspath(bit_path)
+    if not selftest:
+        # diff_test.sh builds firmware with synthetic inputs and all-zero golden
+        # values: refuse anything that lacks the first public golden output.
+        header = open(os.path.join(PLATFORM, "sw/models/public_testbench.h")).read()
+        golden = header[header.index("public_golden_output"):]
+        first = float(re.search(r"=\s*\{\s*\{\s*([-+\d.eE]+)", golden).group(1))
+        with open(bin_path, "rb") as image:
+            if struct.pack("<f", first) not in image.read():
+                sys.exit(f">> [ERROR] {bin_path} does not contain the public test bench.")
     port = upload.find_port()
     if not port:
         sys.exit(">> [ERROR] No USB serial port found.")

@@ -158,6 +158,10 @@ def generate(directory, seed):
         bias = data(cols * 4) if rnd.random() < 0.5 else 0
         m.matrix(a, b, c, bias, depth, stride, rows, cols)
     m.copy(data(64 * 3 + 200, 1), BASE + 0x3a000 + rnd.randrange(0, 64), 3, 100)
+    for _ in range(4):                             # longer copies, 4 KB crossings
+        rows, stride = rnd.randint(1, 70), rnd.choice([64, 64, 125, 512, rnd.randint(64, 600)])
+        m.copy(data(rows * stride + 64, rnd.choice([1, 4])),
+               BASE + 0x38000 + rnd.randrange(0, 0x1000), rows, stride)
     # Packed-panel tiles: operands are whatever random bytes sit at the panel
     # addresses (4 KB aligned or merely word aligned), one or several chunks.
     for case in range(8):

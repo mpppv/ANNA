@@ -48,8 +48,8 @@ module NPU (
     output M_AXI_RREADY
 );
   localparam [4:0] Idle = 0, BiasStart = 1, BiasWait = 2, LoadFirst = 3, WaitFirst = 4,
-                   Compute = 5, Overlap = 6, Join = 7, ReadSums = 8, QuantDrain = 9,
-                   WriteStart = 10, WriteWait = 11, CopyStart = 12, CopyWait = 13,
+                   Compute = 5, Overlap = 6, Join = 7, RowStart = 8, ReadSums = 9,
+                   WriteWait = 11, CopyStart = 12, CopyWait = 13,
                    Finish = 14, MapWait = 15;
   reg [4:0] state_q, state_d;
   reg [31:0] a_q, b_q, c_q, bias_q, dst_stride_q;
@@ -60,12 +60,11 @@ module NPU (
   reg [5:0] last_m_q, out_row_q;
   reg [6:0] last_n_q;                // up to 128 columns per tile
   reg [4:0] out_word_q;              // four result columns per cycle
-  // Rows longer than 64 bytes are written in two halves. The second half goes
-  // right behind the first, or, with panel output, into the next 4 KB panel.
-  reg half_q, panel_out_q;
+  reg out_slot_q;                    // row buffer being filled
+  reg panel_out_q;                   // columns 64..127 go to the next 4 KB panel
   reg [15:0] k_q, load_k_q;
   reg page_q, load_page_q, copy_q;
-  reg [31:0] dst_addr_q, copy_src_q, copy_stride_q;
+  reg [31:0] copy_src_q, copy_stride_q;
   reg [15:0] copy_rows_q;
   reg [6:0] load_bytes_q;
   wire [15:0] remaining = depth_q - k_q;
@@ -73,8 +72,6 @@ module NPU (
   wire [6:0] compute_bytes = has_next ? 7'd64 : remaining[6:0];
   wire [6:0] rounded_bytes = compute_bytes + 7'd3;
   wire [7:0] row_bytes = {1'b0, last_n_q} + 8'd1;
-  wire [6:0] half_bytes = !half_q && last_n_q[6] ? 7'd64 : {1'b0, last_n_q[5:0]} + 7'd1;
-  wire [31:0] half_offset = !half_q ? 32'd0 : panel_out_q ? 32'd4096 : 32'd64;
   // 10 = matrix tile whose operands are packed panels (bert_packed_loader).
   reg panels_q;
   wire packed_cmd = funct3_i == 4'd6 && funct7_i == 32'd10;
@@ -144,16 +141,17 @@ module NPU (
 
   wire array_busy;
   wire [127:0] result;
-  wire [3:0] wr_index;
   wire wr_done, wr_error;
   wire [3:0] quant_valid;
-  wire [4:0] quant_word [0:3];
+  wire [5:0] quant_tag [0:3];        // {row buffer, word}
   wire [31:0] quant_bytes;
   reg [3:0] result_valid_q;
-  reg [4:0] result_word_q;
-  reg [31:0] output_mem [0:31];
+  reg [5:0] result_tag_q;
   wire [4:0] last_word = last_n_q[6:2];
-  wire [3:0] prev_index = wr_index - 1'b1;
+  wire slot_ready, fill_slot;
+  wire claim = slot_ready && (state_q == RowStart || state_q == CopyStart);
+  wire copy_fill = state_q == CopyWait && rd_valid;
+  wire copy_failed = state_q == CopyWait && rd_done && rd_error;
 
   assign M_AXI_AWSIZE = 3'd2;
   assign M_AXI_ARSIZE = 3'd2;
@@ -175,7 +173,7 @@ module NPU (
                           copy_q ? 10'd64 : {3'd0, load_bytes_q};
   bert_read_row u_read (
     .clk_i(clk), .rst_ni(rst_n),
-    .start_i(ld_request || state_q == BiasStart || state_q == CopyStart),
+    .start_i(ld_request || state_q == BiasStart || (state_q == CopyStart && slot_ready)),
     .addr_i(reading_bias ? bias_q : copy_q ? copy_src_q : ld_addr),
     .bytes_i(read_bytes), .done_o(rd_done), .error_o(rd_error),
     .word_valid_o(rd_valid), .word_o(rd_word), .keep_o(rd_keep), .index_o(rd_idx),
@@ -223,20 +221,32 @@ module NPU (
           bias_mem[rd_idx[6:2]] <= rd_word;
         bias_data_q <= bias_mem[out_word_q];
       end
-      bert_quant #(.COL_W(5)) u_quant (
-        .clk_i(clk), .rst_ni(rst_n), .valid_i(result_valid_q[lane]), .col_i(result_word_q),
+      bert_quant #(.COL_W(6)) u_quant (
+        .clk_i(clk), .rst_ni(rst_n), .valid_i(result_valid_q[lane]), .col_i(result_tag_q),
         .sum_i(result[lane*32 +: 32]), .bias_i(bias_q == 0 ? 32'd0 : bias_data_q),
         .multiplier_i(multiplier_q), .shift_i(shift_q), .offset_i(out_offset_q),
         .min_i(min_q), .max_i(max_q), .valid_o(quant_valid[lane]),
-        .col_o(quant_word[lane]), .value_o(quant_bytes[lane*8 +: 8])
+        .col_o(quant_tag[lane]), .value_o(quant_bytes[lane*8 +: 8])
       );
     end
   endgenerate
-  bert_write_row u_write (
-    .clk_i(clk), .rst_ni(rst_n), .start_i(state_q == WriteStart), .addr_i(dst_addr_q + half_offset),
-    .bytes_i(copy_q ? 7'd64 : half_bytes), .done_o(wr_done), .error_o(wr_error),
-    .index_o(wr_index), .current_i(output_mem[{half_q, wr_index}]),
-    .previous_i(output_mem[{half_q, prev_index}]),
+  // Bytes past the last column are never written to memory (strobes).
+  bert_row_writer u_write (
+    .clk_i(clk), .rst_ni(rst_n),
+    .start_i((state_q == Join && state_d == RowStart) || (accepted && copy_cmd && valid_copy)),
+    .abort_i(copy_failed),
+    .rows_i(state_q == Join ? {10'd0, last_m_q} + 16'd1 : rs1_i[15:0]),
+    .bytes_i(state_q == Join ? row_bytes : 8'd64),
+    .dst_i(state_q == Join ? c_q : b_q), .stride_i(state_q == Join ? dst_stride_q : 32'd64),
+    .panel_out_i(state_q == Join && panel_out_q),
+    .slot_ready_o(slot_ready), .fill_slot_o(fill_slot), .claim_i(claim),
+    .fill_i(copy_q ? copy_fill : quant_valid[0]),
+    .fill_addr_i(copy_q ? {out_slot_q, 1'b0, rd_idx[3:0]} : quant_tag[0]),
+    .fill_data_i(copy_q ? rd_word : quant_bytes),
+    .full_i(copy_q ? state_q == CopyWait && rd_done && !rd_error
+                   : quant_valid[0] && quant_tag[0][4:0] == last_word),
+    .full_slot_i(copy_q ? out_slot_q : quant_tag[0][5]),
+    .done_o(wr_done), .error_o(wr_error),
     .awaddr_o(wr_awaddr), .awlen_o(wr_awlen), .awvalid_o(wr_awvalid),
     .awready_i(M_AXI_AWREADY && !map_sel), .wdata_o(wr_wdata), .wstrb_o(wr_wstrb),
     .wvalid_o(wr_wvalid), .wlast_o(wr_wlast), .wready_i(M_AXI_WREADY && !map_sel),
@@ -277,29 +287,20 @@ module NPU (
       Overlap: state_d = Join;
       Join: if (!array_busy && !ld_busy) begin
         if (ld_error) state_d = Finish;
-        else state_d = has_next ? Compute : ReadSums;
+        else state_d = has_next ? Compute : RowStart;
       end
-      ReadSums: if (out_word_q == last_word) state_d = QuantDrain;
-      QuantDrain: if (quant_valid[0] && quant_word[0] == last_word) state_d = WriteStart;
-      WriteStart: state_d = WriteWait;
-      WriteWait: if (wr_done) begin
-        if (wr_error) state_d = Finish;
-        else if (copy_q) state_d = copy_rows_q == 1 ? Finish : CopyStart;
-        else if (!half_q && last_n_q[6]) state_d = WriteStart;
-        else state_d = out_row_q == last_m_q ? Finish : ReadSums;
-      end
-      CopyStart: state_d = CopyWait;
-      CopyWait: if (rd_done) state_d = rd_error ? Finish : WriteStart;
+      RowStart: if (slot_ready) state_d = ReadSums;
+      ReadSums: if (out_word_q == last_word) state_d = out_row_q == last_m_q ? WriteWait : RowStart;
+      CopyStart: if (slot_ready) state_d = CopyWait;
+      CopyWait: if (rd_done) state_d = rd_error || copy_rows_q == 1 ? WriteWait : CopyStart;
+      WriteWait: if (wr_done) state_d = Finish;
       Finish: state_d = Idle;
       default: state_d = Idle;
     endcase
   end
 
   always @(posedge clk) begin
-    result_word_q <= out_word_q;
-    // Bytes past the last column are never written to memory (strobes).
-    if (state_q == CopyWait && rd_valid) output_mem[{1'b0, rd_idx[3:0]}] <= rd_word;
-    else if (quant_valid[0]) output_mem[quant_word[0]] <= quant_bytes;
+    result_tag_q <= {out_slot_q, out_word_q};
   end
   always @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -324,7 +325,7 @@ module NPU (
       last_n_q <= 0;
       out_row_q <= 0;
       out_word_q <= 0;
-      half_q <= 0;
+      out_slot_q <= 0;
       panel_out_q <= 0;
       k_q <= 0;
       load_k_q <= 0;
@@ -332,7 +333,6 @@ module NPU (
       load_bytes_q <= 0;
       page_q <= 0;
       copy_q <= 0;
-      dst_addr_q <= 0;
       copy_src_q <= 0;
       copy_stride_q <= 0;
       copy_rows_q <= 0;
@@ -387,17 +387,13 @@ module NPU (
               load_k_q <= 0;
               load_page_q <= 0;
               load_bytes_q <= depth_q > 64 ? 7'd64 : depth_q[6:0];
-              dst_addr_q <= c_q;
               out_row_q <= 0;
               out_word_q <= 0;
-              half_q <= 0;
             end
             6: begin
               if (!valid_copy) NPU_out <= 1;
               copy_q <= 1;
-              half_q <= 0;
               copy_src_q <= a_q;
-              dst_addr_q <= b_q;
               copy_rows_q <= rs1_i[15:0];
               copy_stride_q <= rs2_i;
             end
@@ -423,17 +419,16 @@ module NPU (
         k_q <= load_k_q;
         page_q <= load_page_q;
       end
-      if (state_q == ReadSums) out_word_q <= out_word_q + 1'b1;
-      if (state_q == WriteWait && wr_done && !copy_q && !half_q && last_n_q[6]) half_q <= 1;
-      else if (state_q == WriteWait && wr_done) begin
-        half_q <= 0;
-        out_word_q <= 0;
-        out_row_q <= out_row_q + 1'b1;
-        if (copy_q) begin
-          dst_addr_q <= dst_addr_q + 32'd64;
-          copy_src_q <= copy_src_q + copy_stride_q;
-          copy_rows_q <= copy_rows_q - 1'b1;
-        end else dst_addr_q <= dst_addr_q + dst_stride_q;
+      if (claim) out_slot_q <= fill_slot;
+      if (state_q == ReadSums) begin
+        if (out_word_q == last_word) begin
+          out_word_q <= 0;
+          out_row_q <= out_row_q + 1'b1;
+        end else out_word_q <= out_word_q + 1'b1;
+      end
+      if (state_q == CopyWait && rd_done) begin
+        copy_src_q <= copy_src_q + copy_stride_q;
+        copy_rows_q <= copy_rows_q - 1'b1;
       end
       if (((state_q == BiasWait || state_q == CopyWait) && rd_done && rd_error) ||
           ((state_q == WaitFirst || state_q == Join) && !ld_busy && ld_error)) NPU_out <= 2;
