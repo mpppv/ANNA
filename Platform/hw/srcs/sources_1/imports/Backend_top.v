@@ -301,20 +301,27 @@ assign ID_reads_pending_load = ID_pc_valid_out & (
         ((decode_rs1 == MEM_rd) | (decode_rs2 == MEM_rd) | (decode_rs3 == MEM_rd)))
 );
 
-wire [31:0] wb_data_in, reg_data1_out, reg_data2_out;
+wire [31:0] wb_data_in, reg_data1_out, reg_data2_out, link_data;
 wire        WB_reg_wr_en_out;
 wire [4:0]  WB_rd_out;
 
 Register m_Register(
     .clk        (clk), .rst_n      (rst_n), .wr_en      (WB_reg_wr_en_out),
     .rs1        (decode_rs1), .rs2        (decode_rs2), .rd         (WB_rd_out),
-    .data_i     (wb_data_in), .rd_data1_o (reg_data1_out), .rd_data2_o (reg_data2_out)
+    .data_i     (wb_data_in), .rd_data1_o (reg_data1_out), .rd_data2_o (reg_data2_out),
+    .link_data_o (link_data)
 );
 
 PipelineRegister #(.WIDTH(1)) m_EX_pred_taken (
     .clk(clk), .rst_n(rst_n), .clear(EX_clear), .en(EX_en),
     .data_i(ID_pred_taken_out), .data_o(EX_pred_taken_out)
 );
+
+// Compare against the destination indices that will be in MEM and WB
+// after this edge. The actual registered write enables qualify matches
+// in EX, so a cleared destination cannot forward.
+wire [4:0] mem_rd_in, mem_rd_next;
+wire [4:0] wb_rd_next = WB_en ? MEM_rd : WB_rd_out;
 
 Exec m_EX(
     .clk              (clk), .rst_n            (rst_n), .en               (EX_en), .clear            (EX_clear),
@@ -330,8 +337,8 @@ Exec m_EX(
     .ALU_sel2_i       (ALU_sel2), .ALU_ctrl_i       (ALU_ctrl), .is_MUL_DIV_i     (is_MUL_DIV),
     .MUL_DIV_ctrl_i   (MUL_DIV_ctrl), .csr_addr_i       (decode_csr_addr), .is_csr_i         (is_csr),
     .is_npu_i         (is_npu), .bypass_sel_i     (bypass_sel), .fetch_invalid_i  (fetch_invalid),
-    .MEM_rd_i         (MEM_rd), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
-    .WB_rd_i          (WB_rd_out), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
+    .MEM_rd_next_i    (mem_rd_next), .MEM_reg_wr_en_i  (MEM_reg_wr_en), .MEM_fwd_data_i   (MEM_result),
+    .WB_rd_next_i     (wb_rd_next), .WB_reg_wr_en_i   (WB_reg_wr_en_out), .wb_data_i        (wb_data_in),
 
     .is_impl_o        (EX_is_impl_out), .pc_valid_o       (EX_pc_valid_out), .inst_o           (EX_inst_out),
     .pc_o             (EX_pc_out), .pc_p4_o          (EX_pc_p4_out), .reg_fwd_data1_o  (EX_fwd_data1), .reg_fwd_data2_o  (EX_fwd_data2),
@@ -403,18 +410,12 @@ wire id_rs1_hazard = (decode_rs1 != 5'd0) &
     ((EX_reg_wr_en_out & (decode_rs1 == EX_rd_out)) |
      (MEM_reg_wr_en    & (decode_rs1 == MEM_rd)));
 
-// Speculative jalr target computed straight off ID's raw register read
-// (reg_data1_out, not EX's forwarded reg_fwd_data1_o) -- cheap (one adder,
-// no ForwardUnit compare first), but only trustworthy when id_rs1_hazard is
-// clear. Only meaningful for a RAS-predicted return (same condition RAS.v
-// checks internally); computed unconditionally since gating it would just
-// relocate the same mux, not remove it. See EX_jalr_mispredicted below for
-// why this exists: comparing against ALU_out directly put ForwardUnit's
-// compare + the ALU's carry-chain adder on the path feeding
-// redirect_valid_o, which fans out to the whole frontend instruction
-// buffer's flush logic and blew timing by -2.8ns when first tried.
-wire [31:0] id_jalr_target = reg_data1_out + decode_imm;
-wire        id_jalr_target_valid = ~id_rs1_hazard;
+// RAS.v only predicts returns through x1 or x5. Use the short link
+// read for this half-cycle target calculation. Keep the hazard check
+// and the forwarded ALU target for actual redirects.
+wire id_uses_link = (decode_rs1 == 5'd1) || (decode_rs1 == 5'd5);
+wire [31:0] id_jalr_target = link_data + decode_imm;
+wire        id_jalr_target_valid = id_uses_link && !id_rs1_hazard;
 
 // EX's own live-signal-derived reg_wr_en, shared by both the pending buffer
 // (below) and the direct/normal path -- ~EX_is_mem_op: a load/store/CBO/
@@ -506,6 +507,9 @@ EX_MEM_Reg m_EX_pending(
 // EX_MEM_Reg's real input: the buffer's held content on a drain cycle
 // (PipelineCtrl.v's MEM_en only fires via "drain" when buffer_valid is set,
 // see PipelineCtrl.v), otherwise EX's live output exactly as before.
+assign mem_rd_in = buffer_valid ? pending_rd : EX_rd_out;
+assign mem_rd_next = MEM_en ? mem_rd_in : MEM_rd;
+
 EX_MEM_Reg m_EX_MEM(
     .clk (clk), .rst_n (rst_n),
     .en    (MEM_en), .clear (MEM_clear),
@@ -513,7 +517,7 @@ EX_MEM_Reg m_EX_MEM(
     .pc_valid_i  (buffer_valid ? pending_pc_valid  : EX_pc_valid_out),
     .is_impl_i   (buffer_valid ? pending_is_impl   : EX_is_impl_out),
     .pc_p4_i     (buffer_valid ? pending_pc_p4     : EX_pc_p4_out),
-    .rd_i        (buffer_valid ? pending_rd        : EX_rd_out),
+    .rd_i        (mem_rd_in),
     .reg_wr_en_i (buffer_valid ? pending_reg_wr_en : EX_live_reg_wr_en),
     .result_i    (buffer_valid ? pending_result    : EX_result_r),
 
