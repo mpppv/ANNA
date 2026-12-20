@@ -62,7 +62,7 @@ FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; i
 
 ### Results on the Arty A7-100T (65 MHz)
 
-Post-route timing: WNS +0.141 ns, WHS +0.014 ns (CPU/NPU clock domain: +0.360 ns and +0.096 ns; the worst paths are in the platform's memory controller). NPU utilization: 8823 LUTs, 4098 FFs, 57 RAMB18, 196 DSP48.
+Post-route timing: WNS +0.141 ns, WHS +0.014 ns (register-to-register paths of the CPU/NPU clock domain: +0.360 ns and +0.096 ns; the overall WNS is an asynchronous-reset recovery path). NPU utilization: 8823 LUTs, 4098 FFs, 57 RAMB18, 196 DSP48.
 
 | | Cycles per inference | Time per inference |
 |---|---|---|
