@@ -14,11 +14,11 @@
 
 | Part | Where | How |
 |---|---|---|
-| FULLY_CONNECTED, BATCH_MATMUL | NPU (`Platform/hw/srcs/NPU.v`, `bert_*.v`) | 64x64-tile int8 matrix engine, 4x4 processing elements with 4 MACs each, requantization in hardware, AXI burst DMA for operands and results |
-| FULLY_CONNECTED operand loading | NPU (`bert_packed_loader.v`) | Weights (once, in Prepare, by the CPU) and activations (per call, by the NPU's row-copy DMA) are laid out as contiguous 4 KB panels, so a panel is read with bursts of up to 256 beats instead of one 16-beat burst per row. Q, K and V of a layer share one packed input |
+| FULLY_CONNECTED, BATCH_MATMUL | NPU (`Platform/hw/srcs/NPU.v`, `bert_*.v`) | Output-stationary int8 matrix engine, 4x8 processing elements with 4 MACs each (128 MACs per cycle), tiles of 64 rows x 128 columns, four requantizers. The next chunk of operands is loaded while the current one is computed, and a result row is written while the next one is requantized (`bert_row_writer.v`) |
+| FULLY_CONNECTED operand loading | NPU (`bert_packed_loader.v`) | Weights (once, in Prepare, by the CPU) and activations (per call, by the NPU's row-copy DMA) are laid out as contiguous panels (64 activation rows or 128 weight rows of 64 bytes), so a panel is read with bursts of up to 256 beats instead of one 16-beat burst per row. Q, K and V of a layer share one packed input |
 | ADD, SUB, MUL, SQUARED_DIFFERENCE | NPU (`bert_map.v`) | Element-wise engine, four bytes per cycle (four lanes, each with its own copy of the lookup tables): table lookup or 9x9 multiply, the same double-rounding requantization, long read/write bursts; also reports each row's sum |
-| MEAN | CPU, using the row sums reported by the NPU | |
-| TRANSPOSE of the attention heads | NPU | DMA row copy |
+| MEAN | CPU, using the row sums reported by the NPU | Lookup of the output value from the row sum (table built in Prepare) instead of software floating point |
+| TRANSPOSE of the attention heads, large RESHAPE copies | NPU | DMA row copy: one row is written while the next is read |
 | SOFTMAX, RSQRT, remaining element-wise cases | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast paths for the int8 reference kernels (lookup tables, a single-add form of the requantization, reuse of repeated rows and values) |
 | Encoder-level skipping | CPU (`Platform/sw/project/bert_plan.cc`) | See "Dynamic skipping" below |
 
@@ -28,7 +28,7 @@ All TFLM changes are in `Platform/sw/tflm_patches`; nothing under `tflite-micro/
 
 Every decision below is taken from the model's constants and graph structure, never from input values, so all inputs (including hidden test cases) follow the same path and produce the same bytes as the reference kernels.
 
-1. **Constant attention scores.** In 6 of the 8 layers the scalar MUL that rescales the attention scores maps all 256 possible int8 inputs to the same value. For those layers the Q and K projections, their transposes and Q.K^T are skipped, the mask/bias ADDs and the SOFTMAX are evaluated for a single row, and because every query row of every head then has the same probabilities, P.V is computed for one row and copied.
+1. **Constant attention scores.** In 6 of the 8 layers the scalar MUL that rescales the attention scores maps all 256 possible int8 inputs to the same value. For those layers the Q and K projections, their transposes and Q.K^T are skipped, the mask/bias ADDs and the SOFTMAX are evaluated for a single row, and because every query row of every head then has the same probabilities, P.V is computed for one row. When all probabilities of that row are equal as well (checked at run time; true for this model), P.V is that constant times the column sums of V, so V is summed right after its projection instead of being reshaped, transposed and multiplied; otherwise the general path runs.
 2. **[CLS] only after the last attention.** The graph reads only token 0 of the last layer (STRIDED_SLICE before the pooler), so the row-wise ops after the last layer's attention process one row.
 
 #### Effect of the skipping (emulator)
@@ -37,10 +37,10 @@ Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platfo
 
 | Per inference | Without skipping | With skipping | Reduction |
 |---|---|---|---|
-| CPU instructions | 23.88 M | 13.47 M | -44% (1.77x) |
+| CPU instructions | 11.13 M | 7.38 M | -34% |
 | NPU MACs | 3.27 G | 2.33 G | -29% |
-| NPU matrix tiles | 1545 | 1025 | -34% |
-| NPU transposes | 32 | 20 | -38% |
+| NPU matrix tiles (64x128) | 837 | 505 | -40% |
+| NPU transposes | 32 | 14 | -56% |
 | NPU element-wise DMA | 10.6 MB | 7.9 MB | -25% |
 | Golden test | 5/5 PASS | 5/5 PASS | outputs identical |
 
@@ -56,12 +56,13 @@ FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; i
 
 ### Processing done in Prepare (AllocateTensors)
 
-- `FULLY_CONNECTED` Prepare copies each constant weight tensor into the panel order the NPU loads (`bert::PackWeights`): 64 rows x 64 bytes per panel, one panel per 64 output channels and 64 bytes of depth. The copies (about 24 MB) live in a static pool in `.bss`; the values are unchanged.
+- `FULLY_CONNECTED` Prepare copies each constant weight tensor into the panel order the NPU loads (`bert::PackWeights`): 128 rows x 64 bytes per panel, one panel per 128 output channels and 64 bytes of depth. The copies (about 24 MB) live in a static pool in `.bss`; the values are unchanged.
 - `MUL` Prepare evaluates each attention-score scaling op for all 256 inputs to find the constant layers used by the dynamic skipping (`bert::PrepareMul`). At run time the op is evaluated for all 256 inputs again before the result is relied on.
+- `MEAN` Prepare records, for each op, the row sum at which every output value starts (`bert::PrepareMean`), using exact evaluations of the reference kernel's own expression.
 
 ### Results on the Arty A7-100T (65 MHz)
 
-Post-route timing: WNS +0.476 ns, WHS +0.006 ns (the worst hold path is in the platform itself, not in the CPU/NPU clock domain, whose hold slack is +0.085 ns). NPU utilization: 7634 LUTs, 3525 FFs, 34 RAMB18, 104 DSP48.
+Post-route timing: WNS +0.141 ns, WHS +0.014 ns (CPU/NPU clock domain: +0.360 ns and +0.096 ns; the worst paths are in the platform's memory controller). NPU utilization: 8823 LUTs, 4098 FFs, 57 RAMB18, 196 DSP48.
 
 | | Cycles per inference | Time per inference |
 |---|---|---|

@@ -11,6 +11,8 @@ the bootloader's SYNC is not missed (no reset button needed).
 """
 import os
 import re
+import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -28,11 +30,23 @@ import upload  # noqa: E402  (the platform's own uploader)
 RUN_TIMEOUT_S = 900
 
 
-def stop_hardware_manager(signal="-9"):
-    """Stop the JTAG side of Vivado only: hw_server and the Vivado instances
-    running program.tcl or the upload server. A synthesis run is left alone."""
-    for pattern in ("hw_server", "program.tcl", "vivado_jtag_server.tcl"):
-        subprocess.run(["pkill", signal, "-f", pattern], stderr=subprocess.DEVNULL)
+def stop_hardware_manager():
+    """Stop the JTAG side of Vivado only: hw_server, cs_server and the Vivado
+    instances running program.tcl or the upload server. Synthesis runs, and
+    anything that merely mentions those names, are left alone."""
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            name = open(f"/proc/{pid}/comm").read().strip()
+            command = open(f"/proc/{pid}/cmdline").read()
+        except OSError:
+            continue
+        jtag_vivado = name in ("vivado", "loader") and (
+            "program.tcl" in command or "vivado_jtag_server.tcl" in command)
+        if name in ("hw_server", "cs_server") or jtag_vivado:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def pump(ser, captured, until, timeout):
@@ -92,6 +106,9 @@ def main():
 
         upload.start_vivado_server()
         start = time.time()
+        # Progress arrives many times a second; a minute of silence means the
+        # JTAG link is dead (typically USB pass-through to WSL was reset).
+        socket.setdefaulttimeout(60)
         if not upload.do_upload(bin_path):
             sys.exit(">> [ERROR] Upload failed.")
         print(f">> Upload took {time.time() - start:.0f} s", flush=True)
@@ -118,7 +135,7 @@ def main():
         if ser.in_waiting:
             sys.stdout.write(ser.read(ser.in_waiting).decode("utf-8", "replace"))
         print(f"\n>> Board run finished ({time.time() - start:.0f} s wall clock for the 't' entry).")
-    stop_hardware_manager("-TERM")
+    stop_hardware_manager()
 
 
 if __name__ == "__main__":
