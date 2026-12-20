@@ -3,6 +3,7 @@ utils_1/
 *.git/
 .Xil/
 build/
+Platform/timing/
 Platform/hw/srcs/sources_1/bd/MMIO/ipshared/
 vivado*.jou
 vivado*.log

@@ -6,7 +6,7 @@
 |---|---|---|
 | Henry | henrynctu-alt | NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
 | Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
-| mpppv | mpppv | _To be filled in_ |
+| mpppv | mpppv | Clock speedup|
 
 ## Additional Comment
 
@@ -94,3 +94,17 @@ The startup code clears `.bss` only, while the compiler places zero-initialized 
 
 - All state of this project that must start at zero is placed in `.bss` explicitly (`BERT_ZEROED` in `bert_accel.h`).
 - The C library's and TFLM's small statics in that region (`__malloc_top_pad`, malloc statistics, `errno`, `__fdlib_version`, TFLM's error reporter pointer) are zeroed at the start of the TFLM menu entry (`ClearSmallBss` in `Platform/sw/project/sbss_init.cc`). Without this, on a board whose DDR is not zero, `malloc` fails and `printf("%f")` prints `Actual=0.` followed by NUL bytes instead of the digits; the PASS/FAIL check itself is not affected.
+
+### 70 MHz timing and verification
+
+The worst setup path on `clk_out2_MMIO_clk_wiz_0_1` ended at the instruction queue's write enable in [lB_queue.v](Platform/hw/srcs/sources_1/imports/lB_queue.v). A full queue can accept a push if it also pops that cycle, so the write enable depends on the CPU's late data-cache hit decision.
+
+Enabling Vivado's `AggressiveExplore` post-route physical optimization in [build.patch](Platform/timing/build.patch) improved WNS from −0.422 ns to +0.008 ns without any RTL changes.
+
+| Post-route WNS | WHS | WPWS | Failing endpoints |
+|---:|---:|---:|---:|
+| +0.008 ns | +0.017 ns | +0.206 ns | 0 |
+
+All self-tests and all five public inference tests passed. The five inferences took 598,306,548 cycles (8.547 s total at 70 MHz).
+
+To increase timing margin, I plan to delay the array write in `lB_queue.v` by one cycle and forward pending data when it reaches the head of the queue.
