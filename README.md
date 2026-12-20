@@ -100,9 +100,13 @@ The startup code clears `.bss` only, while the compiler places zero-initialized 
 The worst setup path on `clk_out2_MMIO_clk_wiz_0_1` ended at the instruction queue's write enable in [lB_queue.v](Platform/hw/srcs/sources_1/imports/lB_queue.v). A full queue can accept a push if it also pops that cycle, so the write enable depends on the CPU's late data-cache hit decision.
 
 | Post-route WNS | WHS |
-|---:|---:|---:|
+|---:|---:|
 | +0.530 ns | +0.006 ns |
 
-The implementation passes all self-tests and all five public inference tests. The five inferences took 589947532 cycles, 8427 ms total at 70 MHz (vs 585440083 cycles, ~9000 ms at 65 MHz).
+The implementation passes all self-tests and all five public inference tests. The results of the inference
+|  | 65 MHz | 70 MHz |
+|---:|---:|---:|
+| Cycles | 585440083 | 589947532 |
+| Time (ms) | 9006 | 8427 |
 
-Now it seems to be possible to increase the clock speed to 80 MHx. I am going to take a look at d-cache access and memory admission in [lB_queue.v](Platform/hw/srcs/sources_1/imports/EX_MEM_Reg.v) to remove combinational logic from the lookup path, specifically `is_plain_ldst`, `is_cacheable`, etc. 
+Now, it seems possible to increase the clock speed up to 80 MHx. I am going to take a look at d-cache access and memory admission in [EX_MEM_Reg.v](Platform/hw/srcs/sources_1/imports/EX_MEM_Reg.v) to remove combinational logic from the lookup path, specifically `is_plain_ldst`, `is_cacheable`, etc. 
