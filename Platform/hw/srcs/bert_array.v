@@ -11,8 +11,8 @@ module bert_array (
 );
   reg issue_q;
   reg [3:0] rm_q, cn_q, word_q;
-  reg [3:0] valid_q, first_q, last_q;
-  reg [7:0] tag_q [0:3];
+  reg [4:0] valid_q, first_q, last_q;
+  reg [7:0] tag_q [0:4];
   wire final_word = {1'b0, word_q} + 5'd1 == words_i;
   wire [35:0] a_word [0:3];
   wire [35:0] b_word [0:7];
@@ -48,8 +48,8 @@ module bert_array (
       for (col = 0; col < 8; col = col + 1) begin : gen_pe_col
         bert_pe u_pe (
           .clk_i(clk_i), .a_i(a_word[row]), .b_i(b_word[col]),
-          .prior_addr_i(tag_q[2]), .write_addr_i(tag_q[3]), .valid_i(valid_q[3]),
-          .first_i(first_q[3]), .last_i(last_q[3]), .clear_i(clear_i),
+          .prior_addr_i(tag_q[3]), .write_addr_i(tag_q[4]), .valid_i(valid_q[4]),
+          .first_i(first_q[4]), .last_i(last_q[4]), .clear_i(clear_i),
           .result_addr_i({result_row_i[5:2], result_word_i[4:1]}),
           .result_read_i(result_read_i), .result_o(result[row*8+col])
         );
@@ -62,6 +62,7 @@ module bert_array (
     tag_q[1] <= tag_q[0];
     tag_q[2] <= tag_q[1];
     tag_q[3] <= tag_q[2];
+    tag_q[4] <= tag_q[3];
   end
   always @(posedge clk_i or negedge rst_ni) begin
     if (!rst_ni) begin
@@ -73,9 +74,9 @@ module bert_array (
       rm_q <= 0;
       cn_q <= 0;
     end else begin
-      valid_q <= {valid_q[2:0], issue_q};
-      first_q <= {first_q[2:0], word_q == 0};
-      last_q <= {last_q[2:0], final_word};
+      valid_q <= {valid_q[3:0], issue_q};
+      first_q <= {first_q[3:0], word_q == 0};
+      last_q <= {last_q[3:0], final_word};
       if (start_i) begin
         issue_q <= 1;
         word_q <= 0;
