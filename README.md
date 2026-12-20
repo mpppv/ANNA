@@ -6,7 +6,7 @@
 |---|---|---|
 | Henry | henrynctu-alt | NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
 | Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
-| mpppv | mpppv | Clock speedup to 75MHz |
+| mpppv | mpppv | CPU timing for 75 MHz: instruction-queue write (`lB_queue.v`), load/store alignment check (`EX_MEM_Reg.v`, `MEM.v`), branch redirect and return-address prediction (`RAS.v`, `PipelineCtrl.v`, `Backend_top.v`) |
 
 ## Additional Comment
 
@@ -33,7 +33,7 @@ Every decision below is taken from the model's constants and graph structure, ne
 
 #### Effect of the skipping
 
-Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time; the last rows are measured on the board (Arty A7-100T, 65 MHz).
+Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time; the last rows are measured on the board (Arty A7-100T, 65 MHz, before the cache change below).
 
 | Per inference | Without skipping | With skipping | Reduction |
 |---|---|---|---|
@@ -62,16 +62,20 @@ FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; i
 - `MUL` Prepare evaluates each attention-score scaling op for all 256 inputs to find the constant layers used by the dynamic skipping (`bert::PrepareMul`). At run time the op is evaluated for all 256 inputs again before the result is relied on.
 - `MEAN` Prepare records, for each op, the row sum at which every output value starts (`bert::PrepareMean`), using exact evaluations of the reference kernel's own expression.
 
-### Results on the Arty A7-100T (65 MHz)
+### Results on the Arty A7-100T (75 MHz)
 
-Post-route timing: WNS +0.141 ns, WHS +0.014 ns (register-to-register paths of the CPU/NPU clock domain: +0.360 ns and +0.096 ns; the overall WNS is an asynchronous-reset recovery path). NPU utilization: 8823 LUTs, 4098 FFs, 57 RAMB18, 196 DSP48.
+Post-route timing: WNS +0.128 ns, WHS +0.012 ns, no failing endpoints. NPU utilization: 8817 LUTs, 4098 FFs, 57 RAMB18, 196 DSP48.
 
 | | Cycles per inference | Time per inference |
 |---|---|---|
 | Provided software-only reference (from the spec) | about 52.6e9 | about 810 s |
-| This design, public test cases | 5.41e7 to 5.59e7 | 0.83 to 0.86 s (4208 ms for the five) |
+| This design, public test cases | 5.22e7 to 5.39e7 | 0.70 to 0.72 s (3512 ms for the five) |
 
 All five public test cases pass. The cycle count varies slightly with the input (reuse of repeated rows in the CPU kernels).
+
+### D-cache and DMA
+
+`fence.i` writes back every dirty line of the D-cache; in this design it also invalidates the whole cache (`dcache_pro.v`). One `fence.i` before each NPU command therefore replaces flushing every 32-byte line of the result. Because of this the firmware needs the bitstream built from the same tree.
 
 ### Build options (`APP_DEFINES` in `Platform/sw/project.mk`)
 
@@ -86,6 +90,7 @@ All five public test cases pass. The cycle count varies slightly with the input 
 
 - Lab menu entry `n` (NPU self-test, `Platform/sw/project/npu_selftest.cc`): runs every NPU command and the kernel paths built on them on pseudo-random data on the board and compares with a CPU reference.
 - `Platform/hw/sim/run_sim.sh`: RTL simulation of `NPU.v` (Icarus Verilog) against a Python reference model, with an AXI memory model that randomizes latency and back-pressure.
+- `Platform/hw/sim/run_dcache_sim.sh`: unit test of the D-cache with random loads, stores, flushes, fences and DMA writes against a reference memory.
 - `Platform/sw/tools/run_host_test.sh`: randomized bit-exactness test of the CPU kernels against the TFLM reference kernels on the host.
 - `Platform/sw/tools/run_emu.sh`: runs `build/sw/main.bin` in an RV32IM instruction-level emulator with a behavioural NPU model (no board needed). Memory outside the image starts as garbage and misaligned accesses are reported, as on the board. `RVEMU_JUNK=<word>` sets that garbage pattern; `RVEMU_UNINIT=1` lists every load from memory that was never written.
 - `Platform/sw/tools/diff_test.sh`: compares the default build against the reference-kernel build on synthetic inputs (random token ids, several mask shapes) in the emulator.
@@ -106,13 +111,11 @@ Three changes to the CPU allowed the clock to achieve 75 MHz.
 - In [EX_MEM_Reg.v](Platform/hw/srcs/sources_1/imports/EX_MEM_Reg.v), `r_plain_aligned` records whether a load or store fits in one word. In `MEM.v`, `dispatch_is_fast` now combines `reg_plain_aligned_i`, `reg_mem_cacheable_i` and `req_p`, removing the alignment check from the cache lookup path.
 - In [Backend_top.v](Platform/hw/srcs/sources_1/imports/Backend_top.v), `redirect_valid_o` now combines `redirect_flush` with `ras_candidate & ~ras_block`. This lets the CPU resolve a branch in parallel with the return address prediction while keeping the branch redirect's priority.
 
-| Post-route WNS | WHS |
-|---:|---:|
-| +0.114 ns | +0.017 ns |
-
-The implementation passes all self-tests and all five public inference tests. The table compares total inference cycles and time for all five samples
+Measurements of these changes on the design before the 4x8 matrix engine (WNS +0.114 ns, WHS +0.017 ns at 75 MHz), five public cases:
 
 |  | 65 MHz | 70 MHz | 75 MHz |
 |---:|---:|---:|---:|
 | Cycles | 585440083 | 589947532 | 595585315 |
 | Time (ms) | 9006 | 8427 | 7941 |
+
+The final design, which combines them with the 4x8 matrix engine and the cache change, is in "Results" above. The instruction queue was also compared with the original in lockstep simulation (4.5 million comparisons, no difference).
