@@ -16,10 +16,10 @@ namespace {
 const int kPanel = 4096;
 const int kMaxChunks = 32;
 alignas(4096) int8_t a_panels[kMaxChunks * kPanel];
-alignas(4096) int8_t b_panels[kMaxChunks * kPanel];
+alignas(4096) int8_t b_panels[kMaxChunks * 2 * kPanel];  // 128 rows each
 alignas(64) int8_t plain_a[64 * 256], plain_b[64 * 256];
-alignas(64) int8_t result[64 * 80], expected[64 * 80];
-alignas(64) int32_t bias[64];
+alignas(64) int8_t result[64 * 140], expected[64 * 140];
+alignas(64) int32_t bias[128];
 alignas(64) int32_t table_a[256], table_b[256];
 alignas(64) int8_t map_a[1024], map_b[1024], map_out[1024 + 8], map_ref[1024];
 
@@ -80,11 +80,11 @@ void MatrixCase(bool packed, int rows, int cols, int depth, bool with_bias) {
   const int8_t pad_a = int8_t(-q.a_offset), pad_b = int8_t(-q.b_offset);
   if (packed) {
     memset(a_panels, pad_a, chunks * kPanel);
-    memset(b_panels, pad_b, chunks * kPanel);
+    memset(b_panels, pad_b, chunks * 2 * kPanel);
     for (int k = 0; k < chunks; ++k) {
       const int bytes = depth - 64 * k < 64 ? depth - 64 * k : 64;
       for (int r = 0; r < rows; ++r) Fill(a_panels + k * kPanel + r * 64, bytes);
-      for (int r = 0; r < cols; ++r) Fill(b_panels + k * kPanel + r * 64, bytes);
+      for (int r = 0; r < cols; ++r) Fill(b_panels + k * 2 * kPanel + r * 64, bytes);
     }
   } else {
     Fill(plain_a, rows * depth);
@@ -99,7 +99,7 @@ void MatrixCase(bool packed, int rows, int cols, int depth, bool with_bias) {
       for (int k = 0; k < depth; ++k) {
         const int a = packed ? a_panels[(k / 64) * kPanel + m * 64 + k % 64]
                              : plain_a[m * depth + k];
-        const int b = packed ? b_panels[(k / 64) * kPanel + n * 64 + k % 64]
+        const int b = packed ? b_panels[(k / 64) * 2 * kPanel + n * 64 + k % 64]
                              : plain_b[n * depth + k];
         acc += (a + q.a_offset) * (b + q.b_offset);
       }
@@ -303,6 +303,9 @@ void npu_selftest(void) {
   MatrixCase(true, 1, 64, 2048, false);
   MatrixCase(true, 64, 2, 2048, true);
   MatrixCase(true, 64, 64, 2048, true);
+  MatrixCase(true, 64, 128, 512, true);
+  MatrixCase(true, 61, 125, 64, false);
+  MatrixCase(true, 64, 128, 2048, true);
   MatrixCase(true, 7, 33, 130, false);
   for (int mode = 0; mode < 3; ++mode) {
     MapCase(mode, 512, 0);

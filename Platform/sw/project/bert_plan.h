@@ -1,6 +1,7 @@
 #ifndef AAML_BERT_PLAN_H_
 #define AAML_BERT_PLAN_H_
 
+#include <stddef.h>
 #include <stdint.h>
 #include "tensorflow/lite/kernels/internal/types.h"
 
@@ -47,6 +48,15 @@ struct Plan {
   const int8_t* dead_outputs[2];
   // Input of this layer's Q/K/V projections, for packing it once.
   const int8_t* layer_input;
+  // Uniform probabilities (every entry of row[] equal): P.V is the constant
+  // times the column sums of V, which are taken right after the V projection.
+  // Nothing then reads V itself, its RESHAPE or its TRANSPOSE.
+  bool value_summed;
+  const int8_t* value_output;      // the V projection's output
+  int value_cols, value_next;      // columns summed / consumed so far
+  // Between P.V and the attention output projection, when only row 0 of the
+  // attention result is read (all rows equal, or the tail).
+  bool one_row;
   int8_t row[kMaxSequence];
 };
 extern Plan g_plan;
@@ -76,6 +86,13 @@ bool PlanIsDead(const void* tensor);
 // BATCH_MATMUL in that window (Q.K^T) is skipped, so its operands need no
 // preparation.
 bool PlanScoresDead();
+// True while V has been replaced by its column sums: BATCH_MATMUL's operand
+// transpose and the head TRANSPOSE of V are not needed.
+bool PlanValueDead();
+// True when only the first of `rows` token rows will be read (see one_row).
+bool PlanOneRow(int rows);
+// Bytes of a RESHAPE copy that will be read.
+size_t PlanReshapeBytes(size_t bytes);
 
 [[noreturn]] void PlanFatal(const char* what);
 }  // namespace bert

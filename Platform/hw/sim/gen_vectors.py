@@ -63,9 +63,12 @@ class Model:
                 if bias: acc += self.word(bias + 4 * n)
                 out[c + m * stride + n] = self.requant(acc)
         for addr, v in out.items(): self.mem[addr - BASE] = v & 0xff
-    def packed_matrix(self, a, b, c, bias, depth, stride, rows, cols):
-        """Tile from packed panels; mirrors the hardware: whole words of the last chunk."""
-        self.cmd(0, a, b); self.cmd(1, c, bias); self.cmd(2, depth, stride); self.cmd(10, rows, cols)
+    def packed_matrix(self, a, b, c, bias, depth, stride, rows, cols, panel_out=False):
+        """Tile from packed panels (A 4 KB, B 8 KB per chunk); mirrors the
+        hardware: whole words of the last chunk. With panel_out, columns 64..127
+        go to the next 4 KB panel."""
+        self.cmd(0, a, b); self.cmd(1, c, bias)
+        self.cmd(2, depth | (int(panel_out) << 16), stride); self.cmd(10, rows, cols)
         chunks = (depth + 63) // 64
         out = {}
         for m in range(rows):
@@ -74,9 +77,10 @@ class Model:
                 for k in range(chunks):
                     nbytes = 64 if k + 1 < chunks else (depth - 64 * k + 3) // 4 * 4
                     acc += sum((self.byte(a + k * 4096 + m * 64 + t) + self.a_off) *
-                               (self.byte(b + k * 4096 + n * 64 + t) + self.b_off) for t in range(nbytes))
+                               (self.byte(b + k * 8192 + n * 64 + t) + self.b_off) for t in range(nbytes))
                 if bias: acc += self.word(bias + 4 * n)
-                out[c + m * stride + n] = self.requant(acc)
+                where = m * stride + n + (4096 - 64 if panel_out and n >= 64 else 0)
+                out[c + where] = self.requant(acc)
         for addr, v in out.items(): self.mem[addr - BASE] = v & 0xff
     def copy(self, src, dst, rows, stride):
         self.cmd(0, src, dst); self.cmd(6, rows, stride)
@@ -156,8 +160,9 @@ def generate(directory, seed):
     m.copy(data(64 * 3 + 200, 1), BASE + 0x3a000 + rnd.randrange(0, 64), 3, 100)
     # Packed-panel tiles: operands are whatever random bytes sit at the panel
     # addresses (4 KB aligned or merely word aligned), one or several chunks.
-    for case in range(6):
-        rows, cols = rnd.choice([1, 3, 17, 61, 64]), rnd.choice([1, 2, 30, 64])
+    for case in range(8):
+        rows = rnd.choice([1, 3, 17, 61, 64])
+        cols = rnd.choice([1, 2, 30, 64, 65, 100, 125, 128, 128, rnd.randint(1, 128)])
         depth = rnd.choice([1, 5, 64, 65, 128, 190, 256])
         chunks = (depth + 63) // 64
         m.set_quant(rnd.randint(-128, 128), rnd.randint(-128, 128), rand_quant(), rnd.randint(-14, 0),
@@ -171,10 +176,15 @@ def generate(directory, seed):
         stride = cols + rnd.randint(0, 9)
         c = BASE + 0x38000 + rnd.randrange(0, 0x1000)
         bias = data(cols * 4) if rnd.random() < 0.5 else 0
-        m.packed_matrix(a, b, c, bias, depth, stride, rows, cols)
+        panel_out = rnd.random() < 0.4
+        if panel_out: stride = 64
+        m.packed_matrix(a, b, c, bias, depth, stride, rows, cols, panel_out)
         # A legacy tile right after, to check the two loaders hand over cleanly.
         if case % 3 == 0:
             m.matrix(data(5 * 70, 1), data(6 * 70, 1), BASE + 0x39800, 0, 70, 6, 5, 6)
+    m.cmd(2, 64, 256)
+    m.cmd(5, 64, 65, 1)                            # too wide for an unpacked tile
+    m.cmd(10, 64, 129, 1)                          # too wide for a packed one
     m.cmd(0, BASE + 1, BASE); m.cmd(10, 1, 1, 1)   # misaligned packed operand is rejected
     # Element-wise engine.
     counts = [1, 2, 3, 4, 5, 63, 64, 512, 1023, 1024, 500, 125, 1000, 7]

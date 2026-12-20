@@ -20,6 +20,10 @@ BERT_ZEROED int map_mode;
 
 // ---- packed panels ---------------------------------------------------------
 const int kPanel = kTile * kTile;  // bytes: 64 rows of 64
+// A packed tile covers 64 rows of the activations and 128 output columns, so
+// the weights come in panels of 128 rows of 64 bytes.
+const int kWeightTile = 2 * kTile;
+const int kWeightPanel = kWeightTile * kTile;
 struct PackedWeights {
   const int8_t* weights;
   int cols, depth;
@@ -52,17 +56,20 @@ const PackedWeights* FindPacked(const int8_t* weights, int cols, int depth) {
   return nullptr;
 }
 
-// Copies rows x depth bytes into panels[tile][chunk][row][byte]; bytes past
-// `depth` in the last chunk get `pad`, which the NPU's offset turns into 0.
+// Copies rows x depth bytes into panels[tile][chunk][row][byte], tile_rows rows
+// to a panel; bytes past `depth` in the last chunk get `pad`, which the NPU's
+// offset turns into 0.
 void PackPanels(const int8_t* source, int rows, int depth, int8_t pad,
-                int8_t* panels) {
+                int tile_rows, int8_t* panels) {
+  const int panel = tile_rows * kTile;
   const int chunks = (depth + kTile - 1) / kTile;
   for (int r = 0; r < rows; ++r) {
     const int8_t* row = source + r * depth;
-    int8_t* base = panels + (r / kTile) * chunks * kPanel + (r % kTile) * kTile;
+    int8_t* base =
+        panels + (r / tile_rows) * chunks * panel + (r % tile_rows) * kTile;
     for (int k = 0; k < chunks; ++k) {
       const int bytes = depth - k * kTile < kTile ? depth - k * kTile : kTile;
-      int8_t* dst = base + k * kPanel;
+      int8_t* dst = base + k * panel;
       const int8_t* src = row + k * kTile;
       if (bytes == kTile && (reinterpret_cast<uintptr_t>(src) & 3) == 0) {
         typedef uint32_t __attribute__((may_alias)) Word;
@@ -139,15 +146,15 @@ void PackWeights(const int8_t* weights, int cols, int depth,
       FindPacked(weights, cols, depth) || packed_count == kMaxPacked) {
     return;
   }
-  const int tiles = (cols + kTile - 1) / kTile;
+  const int tiles = (cols + kWeightTile - 1) / kWeightTile;
   const int chunks = (depth + kTile - 1) / kTile;
-  const size_t bytes = size_t(tiles) * chunks * kPanel;
+  const size_t bytes = size_t(tiles) * chunks * kWeightPanel;
   if (bytes > kWeightPool - weight_pool_used) {
     return;  // Matrix() falls back to the unpacked path
   }
   int8_t* panels = weight_pool + weight_pool_used;
   weight_pool_used += bytes;
-  PackPanels(weights, cols, depth, int8_t(-weights_offset), panels);
+  PackPanels(weights, cols, depth, int8_t(-weights_offset), kWeightTile, panels);
   packed_weights[packed_count++] = {weights, cols, depth, panels};
 #else
   (void)weights; (void)cols; (void)depth; (void)weights_offset;
@@ -155,28 +162,30 @@ void PackWeights(const int8_t* weights, int cols, int depth,
 }
 
 namespace {
-// One packed-operand run: every 64x64 tile of rows x cols. The result goes to
+// One packed-operand run: every 64x128 tile of rows x cols. The result goes to
 // c (rows `c_stride` apart) or, with `to_panels`, straight into output_panels
 // in the layout the next FULLY_CONNECTED wants for its input.
 void RunPackedTiles(const tflite::FullyConnectedParams& p, int rows, int cols,
                     int depth, const int8_t* a_panels,
-                    const PackedWeights* packed, const int32_t* bias, int8_t* c,
+                    const int8_t* b_panels, const int32_t* bias, int8_t* c,
                     int c_stride, bool to_panels) {
   const int chunks = (depth + kTile - 1) / kTile;
-  cfu_op6(2, depth, to_panels ? kTile : c_stride);
+  // Bit 16: columns 64..127 of a tile go to the next 4 KB output panel.
+  cfu_op6(2, depth | (to_panels ? 1 << 16 : 0), to_panels ? kTile : c_stride);
   cfu_op6(3, Pair(p.input_offset, p.weights_offset), p.output_multiplier);
   cfu_op6(4, Pair(p.output_shift, p.output_offset),
           Pair(p.quantized_activation_min, p.quantized_activation_max));
   for (int m = 0; m < rows; m += kTile) {
-    for (int n = 0; n < cols; n += kTile) {
+    for (int n = 0; n < cols; n += kWeightTile) {
       cfu_op6(0, a_panels + (m / kTile) * chunks * kPanel,
-              packed->panels + (n / kTile) * chunks * kPanel);
+              b_panels + (n / kWeightTile) * chunks * kWeightPanel);
       int8_t* dst = to_panels
                         ? output_panels +
                               ((m / kTile) * (cols / kTile) + n / kTile) * kPanel
                         : c + m * c_stride + n;
       cfu_op6(1, dst, bias ? bias + n : nullptr);
-      Check(cfu_op6(10, std::min(kTile, rows - m), std::min(kTile, cols - n)));
+      Check(cfu_op6(10, std::min(kTile, rows - m),
+                    std::min(kWeightTile, cols - n)));
       Trace('.');
       ++tiles;
     }
@@ -218,7 +227,7 @@ void PackActivations(const int8_t* a, int rows, int depth, int32_t offset) {
       }
     }
   } else {
-    PackPanels(a, rows, depth, int8_t(-offset), activation_panels);
+    PackPanels(a, rows, depth, int8_t(-offset), kTile, activation_panels);
     cpu_wrote_panels = true;
   }
   packed_source = a;
@@ -252,7 +261,8 @@ bool MatrixToPanels(const tflite::FullyConnectedParams& p, int rows, int cols,
   pack_cycles += perf_get_mcycle64() - start;
   // The CPU never touches output_panels, so only its dirty data needs care.
   PrepareDma(output_panels, 0);
-  RunPackedTiles(p, rows, cols, depth, activation_panels, packed, bias, nullptr,
+  RunPackedTiles(p, rows, cols, depth, activation_panels, packed->panels, bias,
+                 nullptr,
                  0, true);
   panel_tensor = tensor;
   panel_rows = rows;
@@ -294,10 +304,18 @@ void Matrix(const tflite::FullyConnectedParams& p, int rows, int cols, int depth
     Trace('f');
     PrepareDma(c, size_t(rows - 1) * c_stride + cols);
     Trace('x');
-    RunPackedTiles(p, rows, cols, depth, a_panels, packed, bias, c, c_stride,
-                   false);
+    RunPackedTiles(p, rows, cols, depth, a_panels, packed->panels, bias, c,
+                   c_stride, false);
     matrix_cycles += perf_get_mcycle64() - start;
     Trace('p');
+    return;
+  }
+  // Operands 64 bytes deep are already in panel order (Q.K^T): no packing.
+  if (depth == kTile && ((reinterpret_cast<uintptr_t>(a) |
+                          reinterpret_cast<uintptr_t>(b)) & 3) == 0) {
+    PrepareDma(c, size_t(rows - 1) * c_stride + cols);
+    RunPackedTiles(p, rows, cols, depth, a, b, bias, c, c_stride, false);
+    matrix_cycles += perf_get_mcycle64() - start;
     return;
   }
   Trace('L');
@@ -382,11 +400,14 @@ bool TransposeHeads(int outer, int middle, int inner, int bytes,
   Trace('T');
   InvalidateRowSums();
   // Q and K of a constant-attention layer are never read.
-  if (PlanEnabled() && g_plan.dead_scores) return true;
+  if (PlanScoresDead() || PlanValueDead()) return true;
   const uint64_t start = perf_get_mcycle64();
-  PrepareDma(dst, size_t(outer) * middle * inner * bytes);
+  // [heads, tokens] -> [tokens, heads] of an attention result of which only
+  // token 0 is read.
+  const int needed = outer == 1 && PlanOneRow(inner) ? 1 : inner;
+  PrepareDma(dst, size_t(outer) * middle * needed * bytes);
   for (int batch = 0; batch < outer; ++batch) {
-    for (int i = 0; i < inner; ++i) {
+    for (int i = 0; i < needed; ++i) {
       cfu_op6(0, src + i * bytes, dst + i * middle * bytes);
       Check(cfu_op6(6, middle, inner * bytes));
     }

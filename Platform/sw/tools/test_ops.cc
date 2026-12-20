@@ -241,6 +241,11 @@ static void TestSoftmax(int iterations) {
     std::vector<int8_t> in(rows * cols), fast(rows * cols, 1), ref(rows * cols, 2);
     Fill(in, Range(0, 2));
     if (Rand() % 3 == 0) for (int r = 0; r < rows; ++r) in[r * cols + Range(0, cols - 1)] = 127;
+    if (Rand() % 2 == 0) {  // flat rows exercise the shared flat result
+      for (int r = 0; r < rows; ++r) {
+        if (Rand() % 2) memset(in.data() + r * cols, Range(-128, 127), cols);
+      }
+    }
     if (Rand() % 2 == 0) {  // repeated rows exercise the row reuse
       for (int r = 1; r < rows; ++r) {
         if (Rand() % 2) memcpy(in.data() + r * cols, in.data() + Range(0, r - 1) * cols, cols);

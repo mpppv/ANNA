@@ -517,7 +517,8 @@ TfLiteStatus BatchMatMulEval(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE(context, rhs_tensor != nullptr);
   TF_LITE_ENSURE(context, lhs_tensor != nullptr);
   // Scores of a constant-attention layer are never computed (bert_plan.h).
-  const bool dead = bert::PlanScoresDead();
+  // V of a layer with uniform probabilities was replaced by its column sums.
+  const bool dead = bert::PlanScoresDead() || bert::PlanValueDead();
   if (!adj_y && !dead) {
     // TODO(b/154760341): Constant tensors should already be transposed, but
     // we transpose once if necessary for now.

@@ -101,6 +101,9 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_STATUS(TfLiteTypeSizeOf(input->type, &input_bytes));
   input_bytes *= ElementCount(*input->dims);
 
+  // Less when the plan knows that only the first token row is read.
+  input_bytes = bert::PlanReshapeBytes(input_bytes);
+
   // Do nothing for in-place reshape, or for the output of a projection that
   // the BERT plan skipped (nothing reads it; see bert_plan.h).
   if (input->data.raw != output->data.raw && !bert::PlanIsDead(input->data.raw)) {

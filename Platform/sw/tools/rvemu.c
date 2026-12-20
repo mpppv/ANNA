@@ -106,7 +106,7 @@ static inline void st32(uint32_t a, uint32_t v) {
 
 // ---------------- NPU behavioural model (mirrors hw/srcs/NPU.v) ----------------
 static struct {
-  uint32_t a, b, c, bias, depth, dst_stride;
+  uint32_t a, b, c, bias, depth, dst_stride, panel_out;
   int32_t a_off, b_off, mult, shift, out_off, min, max;
 } npu;
 static int32_t sext(uint32_t v, int bits) { return (int32_t)(v << (32 - bits)) >> (32 - bits); }
@@ -139,7 +139,7 @@ static uint32_t npu_cmd(uint32_t f3, uint32_t f7, uint32_t rs1, uint32_t rs2) {
   switch (f7) {
     case 0: npu.a = rs1; npu.b = rs2; return 0;
     case 1: npu.c = rs1; npu.bias = rs2; return 0;
-    case 2: npu.depth = rs1 & 0xffff; npu.dst_stride = rs2; return 0;
+    case 2: npu.depth = rs1 & 0xffff; npu.panel_out = (rs1 >> 16) & 1; npu.dst_stride = rs2; return 0;
     case 3: npu.a_off = sext(rs1 & 0x1ff, 9); npu.b_off = sext((rs1 >> 16) & 0x1ff, 9);
             npu.mult = (int32_t)rs2; return 0;
     case 4: npu.shift = sext(rs1 & 0xff, 8); npu.out_off = sext((rs1 >> 16) & 0x1ff, 9);
@@ -174,30 +174,31 @@ static uint32_t npu_cmd(uint32_t f3, uint32_t f7, uint32_t rs1, uint32_t rs2) {
       return 0;
     }
     case 10: {
-      // Matrix tile from packed panels: a/b point at [chunk][row][64 bytes].
+      // Matrix tile from packed panels: a/b point at [chunk][row][64 bytes],
+      // 64 rows to a panel for a and 128 for b.
       uint32_t rows = rs1, cols = rs2, depth = npu.depth;
-      if (rows < 1 || rows > 64 || cols < 1 || cols > 64 || depth == 0 || npu.dst_stride < cols ||
-          (npu.a & 3) || (npu.b & 3)) return 1;
+      if (rows < 1 || rows > 64 || cols < 1 || cols > 128 || depth == 0 ||
+          npu.dst_stride < (npu.panel_out ? 64 : cols) || (npu.a & 3) || (npu.b & 3)) return 1;
       uint32_t chunks = (depth + 63) / 64;
       npu_tiles++; npu_chunks += chunks; npu_rows_out += rows; npu_packed_tiles++;
       npu_macs += (uint64_t)rows * cols * depth;
       for (uint32_t i = 0; i < rows; i++) {
-        uint8_t* out = P(npu.c + i * npu.dst_stride, cols);
         for (uint32_t j = 0; j < cols; j++) {
+          uint32_t where = npu.c + i * npu.dst_stride + j + (npu.panel_out && j >= 64 ? 4096 - 64 : 0);
           int32_t acc = 0;
           for (uint32_t k = 0; k < chunks; k++) {
             // The array always consumes whole words of the last chunk.
             uint32_t bytes = k + 1 < chunks ? 64 : ((depth - 64 * k + 3) & ~3u);
             const int8_t* a = (const int8_t*)P(npu.a + k * 4096 + i * 64, 64);
-            const int8_t* b = (const int8_t*)P(npu.b + k * 4096 + j * 64, 64);
+            const int8_t* b = (const int8_t*)P(npu.b + k * 8192 + j * 64, 64);
             for (uint32_t t = 0; t < bytes; t++) acc += (a[t] + npu.a_off) * (b[t] + npu.b_off);
           }
           if (npu.bias) acc += (int32_t)ld32(npu.bias + 4 * j);
           int32_t v = mbqm(acc, npu.mult, npu.shift) + npu.out_off;
           if (v < npu.min) v = npu.min;
           if (v > npu.max) v = npu.max;
-          out[j] = (uint8_t)v;
-          mark(npu.c + i * npu.dst_stride + j, 1);
+          *P(where, 1) = (uint8_t)v;
+          mark(where, 1);
         }
       }
       return 0;

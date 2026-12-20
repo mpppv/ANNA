@@ -54,6 +54,35 @@ struct Operand {
   bool full(int cols) const { return row_step == cols && col_step == 1; }
 };
 
+// True when all `count` bytes at `data` are equal, checked a word at a time.
+bool AllEqual(const int8_t* data, int count) {
+  const int8_t value = data[0];
+  int i = 1;
+  while (i < count && (reinterpret_cast<uintptr_t>(data + i) & 3)) {
+    if (data[i++] != value) return false;
+  }
+  const uint32_t pattern = uint8_t(value) * 0x01010101u;
+  for (; i + 4 <= count; i += 4) {
+    if (*reinterpret_cast<const AliasedWord*>(data + i) != pattern) return false;
+  }
+  for (; i < count; ++i) {
+    if (data[i] != value) return false;
+  }
+  return true;
+}
+
+void FillBytes(int8_t* data, int8_t value, int count) {
+  int i = 0;
+  while (i < count && (reinterpret_cast<uintptr_t>(data + i) & 3)) {
+    data[i++] = value;
+  }
+  const uint32_t pattern = uint8_t(value) * 0x01010101u;
+  for (; i + 4 <= count; i += 4) {
+    *reinterpret_cast<AliasedWord*>(data + i) = pattern;
+  }
+  while (i < count) data[i++] = value;
+}
+
 bool Classify(const tflite::RuntimeShape& shape, const int8_t* data, int rows,
               int cols, Operand* operand) {
   const int dims = shape.DimensionsCount();
@@ -919,9 +948,18 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
   const int active_rows = score_row ? 1 : outer;
 
   int first_computed = -1, last_computed = -1;
+  // Rows whose scores are all equal (saturated attention has many) share one
+  // result whatever the value is, since only (max - input) matters.
+  bool have_flat = false;
+  int8_t flat = 0;
   for (int i = 0; i < active_rows; ++i) {
     const int8_t* in = input + i * depth;
     int8_t* out = output + i * depth;
+    const bool is_flat = AllEqual(in, depth);
+    if (is_flat && have_flat) {
+      FillBytes(out, flat, depth);
+      continue;
+    }
     // Attention rows repeat a lot: reuse the result of an identical row.
     int same = -1;
     if (last_computed >= 0 &&
@@ -977,6 +1015,10 @@ bool FastSoftmax(const tflite::SoftmaxParams& params,
           int64_t(shifted_scale) * exp_q0[max_in_row - in[c]] + rounding;
       const int32_t shifted = (int32_t(product >> 32) >> high_shift) - 128;
       out[c] = int8_t(shifted > 127 ? 127 : shifted);
+    }
+    if (is_flat) {
+      have_flat = true;
+      flat = out[0];
     }
   }
   if (score_row) {
