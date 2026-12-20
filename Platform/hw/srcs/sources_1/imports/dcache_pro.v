@@ -40,7 +40,7 @@ module dcache_pro(
 	input invalidate_i,
 	input flush_i,
 	input writeback_i,
-	input clean_all_i,       // fence.i: write back every dirty line (level, held until clean_done_o)
+	input clean_all_i,       // fence.i: write back every dirty line, invalidate all (level, held until clean_done_o)
 	output clean_done_o,     // one-cycle pulse when the whole-cache writeback walk has finished
 	
 	// mem interface //
@@ -307,6 +307,11 @@ module dcache_pro(
 					end
 				    else if(rm_complete & ~rm_success)
 				        {exception_saf,exception_laf} = {hold_cpu_wr,~hold_cpu_wr};
+			// fence.i also invalidates: once neither way of the set is dirty, drop
+			// both. Memory may then change behind the cache (NPU DMA) without
+			// the CPU flushing the lines one by one.
+			CL_SCAN: if(!(walk_dty0 | walk_dty1))
+						wr_vld = 2'b11;         // vld_i is 0
 			CL_WMEND: if(wm_complete)   // clear dirty even on a failed write, so the walk always terminates
 						wr_dty = {walk_way, ~walk_way};
 			RECOMP: begin

@@ -89,24 +89,22 @@ uint32_t Pair(int low, int high) {
   return (static_cast<uint32_t>(high) << 16) | (static_cast<uint32_t>(low) & 0xffff);
 }
 
-BERT_ZEROED uint64_t dma_prep_cycles, dma_prep_lines;
+BERT_ZEROED uint64_t dma_prep_cycles;
 BERT_ZEROED unsigned dma_prep_calls;
 
+// Makes memory and cache agree before the NPU reads its inputs and writes
+// `output`. On this SoC fence.i writes back every dirty line of the D-cache and
+// then invalidates all of it (dcache_pro.v), so nothing stale is left for any
+// address, in about a thousand cycles. Needs the bitstream built from this
+// tree: with the original cache, fence.i does not invalidate.
 void PrepareDma(void* output, size_t bytes) {
+  (void)output;
+  (void)bytes;
 #if defined(__riscv)
   const uint64_t prep_start = perf_get_mcycle64();
-  // On THIS SoC fence.i completes a whole-D-cache dirty writeback (MEM.v).
-  // Flush destination lines before DMA, including unrelated dirty edge bytes.
   asm volatile(".word 0x0000100f" ::: "memory");
-  const uintptr_t end = reinterpret_cast<uintptr_t>(output) + bytes;
-  for (uintptr_t line = reinterpret_cast<uintptr_t>(output) & ~uintptr_t(31);
-       line < end; line += 32) {
-    register uintptr_t addr asm("a0") = line;
-    asm volatile(".word 0x0025200f" : "+r"(addr) : : "memory");
-  }
   asm volatile("fence rw,rw" ::: "memory");
   ++dma_prep_calls;
-  dma_prep_lines += (bytes + 31) / 32;
   dma_prep_cycles += perf_get_mcycle64() - prep_start;
 #endif
 }
@@ -424,7 +422,7 @@ void RecordBmm() { ++bmm_calls; }
 void ResetMetrics() {
   fc_calls = bmm_calls = transpose_calls = tiles = map_ops = 0;
   matrix_cycles = transpose_cycles = map_cycles = pack_cycles = 0;
-  dma_prep_cycles = dma_prep_lines = 0;
+  dma_prep_cycles = 0;
   copy_cycles = copy_bytes = cpu_transpose_cycles = 0;
   dma_prep_calls = 0;
 }
@@ -439,9 +437,8 @@ void PrintMetrics() {
   printf(" cycles: "); perf_print_cycles(copy_cycles);
   printf("\nCPU operand transposes (BATCH_MATMUL) cycles: ");
   perf_print_cycles(cpu_transpose_cycles);
-  printf("\nCache maintenance for DMA: calls=%u lines=", dma_prep_calls);
-  perf_print_cycles(dma_prep_lines);
-  printf(" cycles: "); perf_print_cycles(dma_prep_cycles);
+  printf("\nCache maintenance for DMA: calls=%u cycles: ", dma_prep_calls);
+  perf_print_cycles(dma_prep_cycles);
   putchar('\n');
 }
 }  // namespace bert
