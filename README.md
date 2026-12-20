@@ -22,7 +22,7 @@
 | SOFTMAX | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast path: the exponentials come from a table, each distinct value of a row is computed only once, and a row identical to an earlier one reuses its result |
 | RSQRT, remaining element-wise cases | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast paths for the int8 reference kernels (lookup tables, a single-add form of the requantization, reuse of repeated rows and values) |
 | Cache maintenance around the NPU's DMA | CPU D-cache (`dcache_pro.v`) | One `fence.i` writes back and invalidates the whole cache, instead of a loop over every 32-byte line. See "D-cache and DMA" below |
-| Clock | CPU pipeline | 65 to 75 MHz by shortening the CPU's critical paths. See "75 MHz timing" below |
+| Clock | CPU pipeline, NPU array | 65 to 80 MHz by shortening the CPU's critical paths, plus one more register stage in front of the NPU's multipliers. See "80 MHz timing" below |
 | Encoder-level skipping | CPU (`Platform/sw/project/bert_plan.cc`) | See "Dynamic skipping" below |
 
 All TFLM changes are in `Platform/sw/tflm_patches`; nothing under `tflite-micro/` is modified. The model file is the provided `bert_medium_int8.tflite`, unchanged. The AXI interface, block design, constraints, `build_SoC.tcl` and the linker script are unchanged; the NPU only uses its existing AXI master (bursts stay within 4 KB pages and 256 beats).
@@ -36,7 +36,7 @@ Every decision below is taken from the model's constants and graph structure, ne
 
 #### Effect of the skipping
 
-Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time; the last rows are measured on the board (Arty A7-100T, 75 MHz).
+Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platform/sw/tools/rvemu.c`, behavioural NPU model). Values are the average per inference over the five public test cases. CPU instruction counts are not board cycles, and the emulator does not model NPU time; the last rows are measured on the board (Arty A7-100T, 80 MHz).
 
 | Per inference | Without skipping | With skipping | Reduction |
 |---|---|---|---|
@@ -45,8 +45,8 @@ Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platfo
 | NPU matrix tiles (64x128) | 837 | 505 | -40% |
 | NPU transposes | 32 | 14 | -56% |
 | NPU element-wise DMA | 10.6 MB | 7.9 MB | -25% |
-| **Board cycles** | 85.01 M | 52.69 M | -38% (1.61x) |
-| **Board time, five public cases** | 5667 ms | 3512 ms | -38% |
+| **Board cycles** | 85.91 M | 53.14 M | -38% (1.62x) |
+| **Board time, five public cases** | 5369 ms | 3321 ms | -38% |
 | Golden test | 5/5 PASS | 5/5 PASS | outputs identical |
 
 FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; in the constant layers the skipped calls return before starting the NPU.
@@ -65,14 +65,14 @@ FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; i
 - `MUL` Prepare evaluates each attention-score scaling op for all 256 inputs to find the constant layers used by the dynamic skipping (`bert::PrepareMul`). At run time the op is evaluated for all 256 inputs again before the result is relied on.
 - `MEAN` Prepare records, for each op, the row sum at which every output value starts (`bert::PrepareMean`), using exact evaluations of the reference kernel's own expression.
 
-### Results on the Arty A7-100T (75 MHz)
+### Results on the Arty A7-100T (80 MHz)
 
-Post-route timing: WNS +0.128 ns, WHS +0.012 ns, no failing endpoints. NPU utilization: 8839 LUTs, 4098 FFs, 57 RAMB18, 196 DSP48.
+Post-route timing: WNS +0.073 ns, WHS +0.017 ns, no failing endpoints. NPU utilization: 8817 LUTs, 4099 FFs, 57 RAMB18, 196 DSP48.
 
 | | Cycles per inference | Time per inference |
 |---|---|---|
 | Provided software-only reference (from the spec) | about 52.6e9 | about 810 s |
-| This design, public test cases | 5.22e7 to 5.39e7 | 0.70 to 0.72 s (3512 ms for the five) |
+| This design, public test cases | 5.26e7 to 5.43e7 | 0.66 to 0.68 s (3321 ms for the five) |
 
 All five public test cases pass. The cycle count varies slightly with the input (reuse of repeated rows in the CPU kernels).
 
@@ -89,6 +89,7 @@ Board measurements of the five public cases (total), all 5/5 PASS:
 | 4x8 matrix engine, 64x128 tiles, double-buffered result writer | 65 MHz | 4208 ms |
 | `fence.i` invalidates the D-cache, SOFTMAX computes each distinct value once | 65 MHz | 3990 ms |
 | CPU critical paths shortened | 75 MHz | 3512 ms |
+| Further CPU critical paths shortened, register stage in front of the NPU multipliers | 80 MHz | 3321 ms |
 
 ### D-cache and DMA
 
@@ -134,12 +135,16 @@ Changes to the CPU allowed the clock to achieve 80 MHz.
 - In [Exec.v](Platform/hw/srcs/sources_1/imports/Exec.v), `match_mem` and `match_wb` capture register-number comparisons before execution. Forwarding still gives MEM priority over WB.
 - In [ALU_top.v](Platform/hw/srcs/sources_1/imports/ALU_top.v), subtraction now computes `a - b` directly. Tying `invB` low removes conditional negation from the barrel shifter's input path.
 
-The same design at both clocks, five public cases:
+- In [bert_pe.v](Platform/hw/srcs/bert_pe.v), the operands are registered once more inside the DSP blocks, because at 75 MHz the worst path ran from the operand RAMs straight into the multipliers.
 
-|  | 65 MHz | 75 MHz |
-|---:|---:|---:|
-| Cycles | 259364936 | 263474732 |
-| Time (ms) | 3990 | 3512 |
-| Post-route WNS / WHS | +0.398 / +0.006 ns | +0.128 / +0.012 ns |
+The same design at each clock, five public cases:
 
-The cycle count rises slightly because the DDR memory does not get faster with the CPU clock. The 65 MHz run used the build with counters (`-DBERT_PRINT_METRICS`). The instruction queue was also compared with the original in lockstep simulation (4.5 million comparisons, no difference).
+|  | 65 MHz | 75 MHz | 80 MHz |
+|---:|---:|---:|---:|
+| Cycles | 259364936 | 263474732 | 265686514 |
+| Time (ms) | 3990 | 3512 | 3321 |
+| Post-route WNS / WHS | +0.398 / +0.006 ns | +0.128 / +0.012 ns | +0.073 / +0.017 ns |
+
+The cycle count rises slightly because the DDR memory does not get faster with the CPU clock. The 65 MHz run used the build with counters (`-DBERT_PRINT_METRICS`).
+
+The 80 MHz CPU was compared with the 75 MHz CPU in lockstep RTL simulation, checking the CPU's bus and NPU outputs on every cycle: the complete BERT firmware with the five public cases (271 million cycles) and 17 random programs (26 million cycles) showed no difference.
