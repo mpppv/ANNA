@@ -38,6 +38,7 @@ module RAS #(
     input  wire [4:0]  id_rs1,
     input  wire [31:0] id_pc_p4,
 
+    output wire        candidate_o,
     output wire        predict_valid_o,
     output wire [31:0] predict_pc_o
 );
@@ -57,7 +58,8 @@ wire is_return = id_valid & is_jalr & rs1_is_link & ~rd_is_link;
 
 wire fire = en & ~clear;
 
-assign predict_valid_o = fire & is_return & (sp != {PTR_W{1'b0}});
+assign candidate_o = en & is_return & (sp != {PTR_W{1'b0}});
+assign predict_valid_o = candidate_o & ~clear;
 assign predict_pc_o    = stack[sp - 1'b1];
 
 always @(posedge clk or negedge rst_n) begin

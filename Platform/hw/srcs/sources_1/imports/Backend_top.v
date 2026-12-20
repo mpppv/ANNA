@@ -165,9 +165,9 @@ wire EX_has_result = EX_done && EX_pc_valid_out && EX_is_impl_out;
 // All flow control lives in PipelineCtrl; these are the raw conditions it
 // works from, and the enables/clears it hands back.
 wire pc_en, ID_en, ID_clear, EX_en, EX_clear, MEM_en, MEM_clear, WB_en, WB_clear;
-wire ras_clear;
+wire ras_clear, ras_block, ras_candidate;
 
-assign redirect_valid_o = redirect_flush | ras_predict_valid;
+assign redirect_valid_o = redirect_flush | (ras_candidate & ~ras_block);
 assign redirect_pc_o    = redirect_flush
     ? (control_mispredict ? control_next_pc : EX_pc_p4_out)
     : ras_predict_pc;
@@ -212,7 +212,7 @@ PipelineCtrl m_PipelineCtrl(
     .EX_en      (EX_en),  .EX_clear  (EX_clear),
     .MEM_en     (MEM_en), .MEM_clear (MEM_clear),
     .WB_en      (WB_en),  .WB_clear  (WB_clear),
-    .ras_clear_o (ras_clear)
+    .ras_clear_o (ras_clear), .ras_block_o (ras_block)
 );
 
 wire        ID_pc_valid_out;
@@ -252,6 +252,7 @@ RAS m_RAS(
     .id_valid   (ID_pc_valid_out), .id_inst    (ID_inst_out),
     .id_rd      (decode_rd), .id_rs1     (decode_rs1),
     .id_pc_p4   (ID_pc_p4_out),
+    .candidate_o (ras_candidate),
     .predict_valid_o (ras_predict_valid), .predict_pc_o    (ras_predict_pc)
 );
 
@@ -389,7 +390,7 @@ wire        MEM_mem_wr_en;
 wire [ 3:0] MEM_mem_ctrl;
 wire [31:0] MEM_mem_addr, MEM_mem_data_wr, MEM_inst, MEM_rb_data;
 wire [ 3:0] MEM_mem_mask;
-wire        MEM_mem_cacheable;
+wire        MEM_mem_cacheable, MEM_plain_aligned;
 
 // RAS timing fix: whether decode_rs1 is safe to trust as already-correct in
 // ID's raw (unforwarded) regfile read. Only EX and MEM producers are
@@ -499,7 +500,7 @@ EX_MEM_Reg m_EX_pending(
     .mem_ctrl_o     (pending_mem_ctrl), .mem_addr_o     (pending_mem_addr),
     .mem_mask_o     (pending_mem_mask), .mem_data_wr_o  (pending_mem_data_wr),
     .inst_o         (pending_inst), .rb_data_o      (pending_rb_data),
-    .mem_cacheable_o (pending_mem_cacheable)
+    .mem_cacheable_o (pending_mem_cacheable), .plain_aligned_o ()
 );
 
 // EX_MEM_Reg's real input: the buffer's held content on a drain cycle
@@ -536,7 +537,7 @@ EX_MEM_Reg m_EX_MEM(
     .mem_ctrl_o     (MEM_mem_ctrl), .mem_addr_o     (MEM_mem_addr),
     .mem_mask_o     (MEM_mem_mask), .mem_data_wr_o  (MEM_mem_data_wr),
     .inst_o         (MEM_inst), .rb_data_o      (MEM_rb_data),
-    .mem_cacheable_o (MEM_mem_cacheable)
+    .mem_cacheable_o (MEM_mem_cacheable), .plain_aligned_o (MEM_plain_aligned)
 );
 
 // NPU dispatch is decoupled from NPU_start_raw by one cycle so NPU always
@@ -622,6 +623,7 @@ MEM m_MEM (
     .reg_mem_ctrl_i      (MEM_mem_ctrl), .reg_mem_addr_i      (MEM_mem_addr),
     .reg_mem_data_wr_i   (MEM_mem_data_wr), .reg_mem_mask_i      (MEM_mem_mask),
     .reg_mem_cacheable_i (MEM_mem_cacheable),
+    .reg_plain_aligned_i (MEM_plain_aligned),
 
     .mem_writeback_value_o (mem_writeback_value), .mem_writeback_valid_o (mem_writeback_valid),
     .mem_hit_o             (mem_hit),
