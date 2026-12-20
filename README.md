@@ -64,7 +64,7 @@ FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; i
 
 ### Results on the Arty A7-100T (75 MHz)
 
-Post-route timing: WNS +0.128 ns, WHS +0.012 ns, no failing endpoints. NPU utilization: 8817 LUTs, 4098 FFs, 57 RAMB18, 196 DSP48.
+Post-route timing: WNS +0.128 ns, WHS +0.012 ns, no failing endpoints. NPU utilization: 8839 LUTs, 4098 FFs, 57 RAMB18, 196 DSP48.
 
 | | Cycles per inference | Time per inference |
 |---|---|---|
