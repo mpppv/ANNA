@@ -113,6 +113,14 @@ TfLiteStatus PrepareMeanOrSumHelper(TfLiteContext* context, TfLiteNode* node,
     op_data->input_scale = input->params.scale;
     op_data->output_zp = output->params.zero_point;
     op_data->output_scale = output->params.scale;
+    // MEAN over the last axis only: elements averaged per output.
+    if (input->type == kTfLiteInt8 && op_data->num_axis == 1 &&
+        axis->data.i32 != nullptr && input->dims->size >= 1 &&
+        (axis->data.i32[0] == input->dims->size - 1 || axis->data.i32[0] == -1)) {
+      bert::PrepareMean(op_data->input_zp, op_data->input_scale,
+                        op_data->output_zp, op_data->output_scale,
+                        input->dims->data[input->dims->size - 1]);
+    }
   }
 
   TF_LITE_ENSURE_OK(

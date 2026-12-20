@@ -69,6 +69,11 @@ bool MatrixToPanels(const tflite::FullyConnectedParams& params, int rows,
 // a layer read the same input. Applies to exactly one call.
 void ReusePackedInput();
 
+// dst = src (bytes, non-overlapping) by the NPU's row copy. Returns false,
+// having done nothing, when the block is not worth it or not supported.
+bool CopyBytes(void* dst, const void* src, size_t bytes);
+void RecordCpuTranspose(uint64_t cycles);
+
 bool TransposeHeads(int outer, int middle, int inner, int bytes,
                     const int8_t* src, int8_t* dst);
 void ResetMetrics();

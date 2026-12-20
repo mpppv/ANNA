@@ -82,8 +82,12 @@ uint32_t Pair(int low, int high) {
   return (static_cast<uint32_t>(high) << 16) | (static_cast<uint32_t>(low) & 0xffff);
 }
 
+BERT_ZEROED uint64_t dma_prep_cycles, dma_prep_lines;
+BERT_ZEROED unsigned dma_prep_calls;
+
 void PrepareDma(void* output, size_t bytes) {
 #if defined(__riscv)
+  const uint64_t prep_start = perf_get_mcycle64();
   // On THIS SoC fence.i completes a whole-D-cache dirty writeback (MEM.v).
   // Flush destination lines before DMA, including unrelated dirty edge bytes.
   asm volatile(".word 0x0000100f" ::: "memory");
@@ -94,6 +98,9 @@ void PrepareDma(void* output, size_t bytes) {
     asm volatile(".word 0x0025200f" : "+r"(addr) : : "memory");
   }
   asm volatile("fence rw,rw" ::: "memory");
+  ++dma_prep_calls;
+  dma_prep_lines += (bytes + 31) / 32;
+  dma_prep_cycles += perf_get_mcycle64() - prep_start;
 #endif
 }
 
@@ -348,6 +355,25 @@ int32_t MapSum() { return int32_t(cfu_op6(11, 0, 0)); }
 void MapEnd() {
   Trace('e'); map_cycles += perf_get_mcycle64() - map_start; }
 
+BERT_ZEROED uint64_t copy_cycles, copy_bytes;
+
+bool CopyBytes(void* dst, const void* src, size_t bytes) {
+  // The NPU's row copy moves 64-byte rows; worth it for large blocks only.
+  if (!Enabled() || bytes < 4096 || bytes % 64 != 0 || bytes / 64 > 65535) {
+    return false;
+  }
+  const uint64_t start = perf_get_mcycle64();
+  PrepareDma(dst, bytes);
+  cfu_op6(0, src, dst);
+  Check(cfu_op6(6, bytes / 64, 64));
+  copy_bytes += bytes;
+  copy_cycles += perf_get_mcycle64() - start;
+  return true;
+}
+
+BERT_ZEROED uint64_t cpu_transpose_cycles;
+void RecordCpuTranspose(uint64_t cycles) { cpu_transpose_cycles += cycles; }
+
 bool TransposeHeads(int outer, int middle, int inner, int bytes,
                     const int8_t* src, int8_t* dst) {
   if (!Enabled() || bytes != 64 || middle < 1 || inner < 1 || middle > 65535) {
@@ -377,6 +403,9 @@ void RecordBmm() { ++bmm_calls; }
 void ResetMetrics() {
   fc_calls = bmm_calls = transpose_calls = tiles = map_ops = 0;
   matrix_cycles = transpose_cycles = map_cycles = pack_cycles = 0;
+  dma_prep_cycles = dma_prep_lines = 0;
+  copy_cycles = copy_bytes = cpu_transpose_cycles = 0;
+  dma_prep_calls = 0;
 }
 void PrintMetrics() {
   printf("NPU FC=%u BMM=%u transpose=%u matrix tiles=%u\n", fc_calls, bmm_calls,
@@ -385,6 +414,13 @@ void PrintMetrics() {
   printf(" (activation packing: "); perf_print_cycles(pack_cycles);
   printf(")\nHead transpose cycles: "); perf_print_cycles(transpose_cycles);
   printf("\nElement-wise engine ops=%u cycles: ", map_ops); perf_print_cycles(map_cycles);
+  printf("\nNPU copies (RESHAPE): bytes="); perf_print_cycles(copy_bytes);
+  printf(" cycles: "); perf_print_cycles(copy_cycles);
+  printf("\nCPU operand transposes (BATCH_MATMUL) cycles: ");
+  perf_print_cycles(cpu_transpose_cycles);
+  printf("\nCache maintenance for DMA: calls=%u lines=", dma_prep_calls);
+  perf_print_cycles(dma_prep_lines);
+  printf(" cycles: "); perf_print_cycles(dma_prep_cycles);
   putchar('\n');
 }
 }  // namespace bert

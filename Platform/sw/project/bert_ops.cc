@@ -581,6 +581,7 @@ bool FastSquaredDifference(const tflite::ArithmeticParams&,
                            const tflite::RuntimeShape&, int8_t*) { return false; }
 bool FastMean(const int8_t*, const int*, int, const int*, int, int32_t, float,
               int32_t, float, int8_t*) { return false; }
+void PrepareMean(int32_t, float, int32_t, float, int) {}
 bool FastSoftmax(const tflite::SoftmaxParams&, const tflite::RuntimeShape&,
                  const int8_t*, const tflite::RuntimeShape&, int8_t*) {
   return false;
@@ -656,6 +657,124 @@ bool FastSquaredDifference(const tflite::ArithmeticParams& p,
                 }, map_ok ? &map : nullptr);
 }
 
+namespace {
+// The float tail of reference_ops::QuantizedMeanOrSum for one output, as a
+// function of the row sum. Kept in one place so the table below and the
+// fallback evaluate exactly the same expression.
+int8_t MeanOfSum(int32_t sum, size_t num_elements_in_axis, float scale,
+                 float bias, int32_t output_zero_point) {
+  float float_mean = static_cast<float>(sum) /
+                     static_cast<float>(num_elements_in_axis);
+  float result = tflite::TfLiteMin(
+      tflite::TfLiteRound(float_mean * scale + bias) + output_zero_point,
+      static_cast<float>(std::numeric_limits<int8_t>::max()));
+  result = tflite::TfLiteMax(
+      result, static_cast<float>(std::numeric_limits<int8_t>::min()));
+  return static_cast<int8_t>(result);
+}
+
+// For a positive scale MeanOfSum is non-decreasing in the sum (each step is
+// monotone), so it is fully described by where it steps up: threshold[v + 128]
+// is the smallest sum whose result is at least v. Built once per MEAN op in
+// Prepare (not timed), with exact evaluations of MeanOfSum only.
+struct MeanTable {
+  int32_t n, output_zero_point;
+  uint32_t scale_bits, bias_bits;
+  int32_t threshold[256];
+};
+const int kMeanTables = 48;
+MeanTable mean_tables[kMeanTables];
+BERT_ZEROED int mean_table_count;
+
+uint32_t FloatBits(float f) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  return u;
+}
+
+const MeanTable* FindMeanTable(int n, float scale, float bias, int32_t zp) {
+  for (int i = 0; i < mean_table_count; ++i) {
+    const MeanTable& t = mean_tables[i];
+    if (t.n == n && t.output_zero_point == zp &&
+        t.scale_bits == FloatBits(scale) && t.bias_bits == FloatBits(bias)) {
+      return &t;
+    }
+  }
+  return nullptr;
+}
+
+void BuildMeanTable(int n, float scale, float bias, int32_t zp) {
+  if (n < 1 || n > (1 << 20) || !(scale > 0.0f) ||
+      mean_table_count == kMeanTables || FindMeanTable(n, scale, bias, zp)) {
+    return;
+  }
+  MeanTable& t = mean_tables[mean_table_count];
+  const int32_t low = -128 * n, high = 127 * n;  // every possible row sum
+  const auto f = [&](int32_t sum) {
+    return int(MeanOfSum(sum, size_t(n), scale, bias, zp));
+  };
+  int32_t previous = low;
+  t.threshold[0] = low;  // every sum gives at least -128
+  for (int v = -127; v <= 127; ++v) {
+    // Smallest sum in [previous, high + 1] with f(sum) >= v (high + 1: none).
+    // Start from the linear estimate and gallop to a bracket, then bisect.
+    const float target = (float(v) - 0.5f - float(zp) - bias) / scale * float(n);
+    int32_t guess = target < float(previous) ? previous
+                    : target > float(high) ? high
+                    : int32_t(target);
+    int32_t below = previous - 1, above = high + 1;  // f(below) < v <= f(above)
+    if (f(guess) >= v) {
+      above = guess;
+      for (int32_t step = 1; above > previous; step *= 2) {
+        const int32_t probe = above - step < previous ? previous : above - step;
+        if (f(probe) >= v) above = probe;
+        else { below = probe; break; }
+      }
+    } else {
+      below = guess;
+      for (int32_t step = 1; below < high; step *= 2) {
+        const int32_t probe = below + step > high ? high : below + step;
+        if (f(probe) < v) below = probe;
+        else { above = probe; break; }
+      }
+    }
+    while (above - below > 1) {
+      const int32_t mid = below + (above - below) / 2;
+      if (f(mid) >= v) above = mid;
+      else below = mid;
+    }
+    t.threshold[v + 128] = above;
+    previous = above > high ? high : above;
+  }
+  t.n = n;
+  t.output_zero_point = zp;
+  t.scale_bits = FloatBits(scale);
+  t.bias_bits = FloatBits(bias);
+  ++mean_table_count;
+}
+
+inline int8_t MeanFromTable(const MeanTable& t, int32_t sum) {
+  // Largest v with threshold[v + 128] <= sum.
+  int lo = 0, hi = 255;
+  while (lo < hi) {
+    const int mid = (lo + hi + 1) / 2;
+    if (t.threshold[mid] <= sum) lo = mid;
+    else hi = mid - 1;
+  }
+  return int8_t(lo - 128);
+}
+}  // namespace
+
+void PrepareMean(int32_t input_zero_point, float input_scale,
+                 int32_t output_zero_point, float output_scale, int n) {
+  if (input_zero_point == output_zero_point && input_scale == output_scale) {
+    return;  // integer path, no table needed
+  }
+  const float scale = input_scale / output_scale;
+  const float bias = -input_zero_point * scale;
+  BuildMeanTable(n, scale, bias, output_zero_point);
+}
+
 bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
               const int* axis, int num_axis, int32_t input_zero_point,
               float input_scale, int32_t output_zero_point, float output_scale,
@@ -678,6 +797,19 @@ bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
   const int active_rows = PlanRows(rows);
   const bool recorded = row_sums.tensor == input && row_sums.cols == cols &&
                         row_sums.rows >= active_rows;
+  const MeanTable* table =
+      same_quantization ? nullptr
+                        : FindMeanTable(cols, scale, bias, output_zero_point);
+  if (table != nullptr) {
+    for (int r = 0; r < active_rows; ++r) {
+      const int32_t sum =
+          recorded ? row_sums.sums[r] : SumBytes(input + r * cols, cols);
+      output[r] = MeanFromTable(*table, sum);
+    }
+    InvalidateRowSums();
+    for (int r = active_rows; r < rows; ++r) output[r] = output[0];
+    return Done("MEAN", output, rows);
+  }
   // The float path below is monotone in the sum (for a positive scale), so
   // two sums with the same result bound an interval with that result.
   struct Interval { int32_t low, high; int8_t value; bool valid; };
@@ -706,14 +838,8 @@ bool FastMean(const int8_t* input, const int* input_dims, int input_num_dims,
       output[r] = static_cast<int8_t>(
           sum / static_cast<int32_t>(num_elements_in_axis));
     } else {
-      float float_mean = static_cast<float>(sum) /
-                         static_cast<float>(num_elements_in_axis);
-      float result = tflite::TfLiteMin(
-          tflite::TfLiteRound(float_mean * scale + bias) + output_zero_point,
-          static_cast<float>(std::numeric_limits<int8_t>::max()));
-      result = tflite::TfLiteMax(
-          result, static_cast<float>(std::numeric_limits<int8_t>::min()));
-      output[r] = static_cast<int8_t>(result);
+      output[r] = MeanOfSum(sum, num_elements_in_axis, scale, bias,
+                            output_zero_point);
       if (monotone) {
         int slot = -1;
         for (int i = 0; i < kIntervals; ++i) {
@@ -867,6 +993,10 @@ void InvalidateRowSums() { row_sums.tensor = nullptr; }
 
 void TransposeLastTwo(const tflite::RuntimeShape& input_shape,
                       const int8_t* input, int8_t* output) {
+#if defined(__riscv)
+  uint32_t start;
+  __asm__ volatile("csrr %0, mcycle" : "=r"(start));
+#endif
   const int dims = input_shape.DimensionsCount();
   const int rows = input_shape.Dims(dims - 2);
   const int cols = input_shape.Dims(dims - 1);
@@ -885,6 +1015,11 @@ void TransposeLastTwo(const tflite::RuntimeShape& input_shape,
     input += size;
     output += size;
   }
+#if defined(__riscv)
+  uint32_t end;
+  __asm__ volatile("csrr %0, mcycle" : "=r"(end));
+  RecordCpuTranspose(end - start);
+#endif
 }
 
 void PrepareMul(const TfLiteTensor* input1, const TfLiteTensor* input2,

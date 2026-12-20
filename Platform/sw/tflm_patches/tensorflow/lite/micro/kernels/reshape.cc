@@ -23,6 +23,7 @@ limitations under the License.
 #include "tensorflow/lite/micro/kernels/kernel_util.h"
 #include "tensorflow/lite/micro/memory_helpers.h"
 #include "tensorflow/lite/micro/micro_utils.h"
+#include "bert_accel.h"
 #include "bert_plan.h"
 
 namespace tflite {
@@ -103,8 +104,10 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   // Do nothing for in-place reshape, or for the output of a projection that
   // the BERT plan skipped (nothing reads it; see bert_plan.h).
   if (input->data.raw != output->data.raw && !bert::PlanIsDead(input->data.raw)) {
-    // Otherwise perform reshape with copy.
-    memcpy(output->data.raw, input->data.raw, input_bytes);
+    // Otherwise perform reshape with copy (large blocks by the NPU).
+    if (!bert::CopyBytes(output->data.raw, input->data.raw, input_bytes)) {
+      memcpy(output->data.raw, input->data.raw, input_bytes);
+    }
   }
   return kTfLiteOk;
 }
