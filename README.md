@@ -67,7 +67,7 @@ Post-route timing: WNS +0.141 ns, WHS +0.014 ns (register-to-register paths of t
 | | Cycles per inference | Time per inference |
 |---|---|---|
 | Provided software-only reference (from the spec) | about 52.6e9 | about 810 s |
-| This design, public test cases | about 1.01e8 | about 1.55 s |
+| This design, public test cases | 5.41e7 to 5.59e7 | 0.83 to 0.86 s (4208 ms for the five) |
 
 All five public test cases pass. The cycle count varies slightly with the input (reuse of repeated rows in the CPU kernels).
 
