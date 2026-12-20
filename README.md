@@ -6,7 +6,7 @@
 |---|---|---|
 | Henry | henrynctu-alt | NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
 | Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
-| mpppv | mpppv | Clock speedup|
+| mpppv | mpppv | Clock speedup to 70MHz |
 
 ## Additional Comment
 
@@ -99,12 +99,10 @@ The startup code clears `.bss` only, while the compiler places zero-initialized 
 
 The worst setup path on `clk_out2_MMIO_clk_wiz_0_1` ended at the instruction queue's write enable in [lB_queue.v](Platform/hw/srcs/sources_1/imports/lB_queue.v). A full queue can accept a push if it also pops that cycle, so the write enable depends on the CPU's late data-cache hit decision.
 
-Enabling Vivado's `AggressiveExplore` post-route physical optimization in [build.patch](Platform/timing/build.patch) improved WNS from −0.422 ns to +0.008 ns without any RTL changes.
+| Post-route WNS | WHS |
+|---:|---:|---:|
+| +0.530 ns | +0.006 ns |
 
-| Post-route WNS | WHS | WPWS | Failing endpoints |
-|---:|---:|---:|---:|
-| +0.008 ns | +0.017 ns | +0.206 ns | 0 |
+The implementation passes all self-tests and all five public inference tests. The five inferences took 589947532 cycles, 8427 ms total at 70 MHz (vs 585440083 cycles, ~9000 ms at 65 MHz).
 
-All self-tests and all five public inference tests passed. The five inferences took 598,306,548 cycles (8.547 s total at 70 MHz).
-
-To increase timing margin, I plan to delay the array write in `lB_queue.v` by one cycle and forward pending data when it reaches the head of the queue.
+Now it seems to be possible to increase the clock speed to 80 MHx. I am going to take a look at d-cache access and memory admission in [lB_queue.v](Platform/hw/srcs/sources_1/imports/EX_MEM_Reg.v) to remove combinational logic from the lookup path, specifically `is_plain_ldst`, `is_cacheable`, etc. 
