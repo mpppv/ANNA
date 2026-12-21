@@ -13,6 +13,9 @@
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tflm_ops.h"
+#ifdef BERT_PROFILE
+#include "operator_profiler.h"
+#endif
 
 extern void reset_profile_state();
 extern void print_profile_summary();
@@ -57,8 +60,14 @@ void tflm_run_inference(void) {
   ProjectOpResolver resolver;
   tflm_register_project_ops(&resolver);
 
+#ifdef BERT_PROFILE
+  OperatorProfiler profiler;
+  tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
+                                       sizeof(tensor_arena), nullptr, &profiler);
+#else
   tflite::MicroInterpreter interpreter(model, resolver, tensor_arena,
                                        sizeof(tensor_arena));
+#endif
   if (interpreter.AllocateTensors() != kTfLiteOk) {
     printf("AllocateTensors failed.\n");
     return;
@@ -81,6 +90,9 @@ void tflm_run_inference(void) {
     
     model_io_prepare_input(input_0, sample_index);
     model_io_prepare_input(input_1, sample_index);
+#ifdef BERT_PROFILE
+    profiler.Reset();
+#endif
 
     printf("Running inference...\n");
     bert::ResetMetrics();
@@ -97,6 +109,9 @@ void tflm_run_inference(void) {
       return;
     }
 
+#ifdef BERT_PROFILE
+    profiler.Print((unsigned)sample_index, cycles);
+#endif
     printf("Inference complete.\n");
     printf("Output type: %d\n", (int)output->type);
     printf("Output bytes: %u\n", (unsigned)output->bytes);
