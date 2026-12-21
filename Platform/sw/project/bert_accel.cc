@@ -15,6 +15,10 @@ constexpr int kTile = 64;
 BERT_ZEROED unsigned fc_calls, bmm_calls, transpose_calls, tiles;
 BERT_ZEROED uint64_t matrix_cycles, transpose_cycles, map_cycles, map_start;
 BERT_ZEROED unsigned map_ops;
+#ifdef BERT_PROFILE
+// Logical MACs requested by matrix commands, excluding tile and SIMD padding.
+BERT_ZEROED uint64_t matrix_macs;
+#endif
 
 BERT_ZEROED int map_mode;
 
@@ -168,6 +172,9 @@ void RunPackedTiles(const tflite::FullyConnectedParams& p, int rows, int cols,
                     const int8_t* b_panels, const int32_t* bias, int8_t* c,
                     int c_stride, bool to_panels) {
   const int chunks = (depth + kTile - 1) / kTile;
+#ifdef BERT_PROFILE
+  matrix_macs += uint64_t(rows) * cols * depth;
+#endif
   // Bit 16: columns 64..127 of a tile go to the next 4 KB output panel.
   cfu_op6(2, depth | (to_panels ? 1 << 16 : 0), to_panels ? kTile : c_stride);
   cfu_op6(3, Pair(p.input_offset, p.weights_offset), p.output_multiplier);
@@ -316,6 +323,9 @@ void Matrix(const tflite::FullyConnectedParams& p, int rows, int cols, int depth
     matrix_cycles += perf_get_mcycle64() - start;
     return;
   }
+#ifdef BERT_PROFILE
+  matrix_macs += uint64_t(rows) * cols * depth;
+#endif
   Trace('L');
   PrepareDma(c, size_t(rows - 1) * c_stride + cols);
   cfu_op6(2, depth, c_stride);
@@ -419,7 +429,18 @@ bool TransposeHeads(int outer, int middle, int inner, int bytes,
 
 void RecordFc() { ++fc_calls; }
 void RecordBmm() { ++bmm_calls; }
+#ifdef BERT_PROFILE
+void PrintMatrixWork(unsigned sample) {
+  printf("MATRIX_WORK,%u,", sample);
+  perf_print_cycles(matrix_macs);
+  printf(",%u,%u\n", tiles, map_ops);
+}
+#endif
+
 void ResetMetrics() {
+#ifdef BERT_PROFILE
+  matrix_macs = 0;
+#endif
   fc_calls = bmm_calls = transpose_calls = tiles = map_ops = 0;
   matrix_cycles = transpose_cycles = map_cycles = pack_cycles = 0;
   dma_prep_cycles = 0;

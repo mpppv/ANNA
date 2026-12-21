@@ -111,6 +111,7 @@ void tflm_run_inference(void) {
 
 #ifdef BERT_PROFILE
     profiler.Print((unsigned)sample_index, cycles);
+    bert::PrintMatrixWork((unsigned)sample_index);
 #endif
     printf("Inference complete.\n");
     printf("Output type: %d\n", (int)output->type);
