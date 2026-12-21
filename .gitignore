@@ -4,6 +4,7 @@ utils_1/
 .Xil/
 build/
 Platform/timing/
+Platform/profile/
 Platform/hw/srcs/sources_1/bd/MMIO/ipshared/
 vivado*.jou
 vivado*.log
