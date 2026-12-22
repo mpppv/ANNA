@@ -78,6 +78,9 @@ bool TransposeHeads(int outer, int middle, int inner, int bytes,
                     const int8_t* src, int8_t* dst);
 void ResetMetrics();
 void PrintMetrics();
+#ifdef BERT_PROFILE
+void PrintMatrixWork(unsigned sample);
+#endif
 void RecordFc();
 void RecordBmm();
 }  // namespace bert
