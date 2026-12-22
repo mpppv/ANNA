@@ -5,7 +5,7 @@
 | Member | GitHub | Contributions |
 |---|---|---|
 | Bruce Chen | brucechen1203 | Bit-exact CPU kernels for the element-wise ops and SOFTMAX; dynamic skipping (constant attention layers, [CLS]-only tail); NPU element-wise engine (`bert_map.v`) and packed-panel operand loader (`bert_packed_loader.v`); matrix engine widened from 4x4 to 4x8 with four requantizers and a buffered result writer (`bert_row_writer.v`); `fence.i` D-cache invalidation for DMA (`dcache_pro.v`); NPU self-test, RTL testbench, emulator and board test scripts; board verification |
-| Henry | henrynctu-alt | Original NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`, the last one since replaced by `bert_row_writer.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
+| Henry | henrynctu-alt | Pipelined element-wise engine (`bert_map.v`: AXI read, compute and write overlap). Original NPU matrix engine (`NPU.v`, `bert_array.v`, `bert_pe.v`, `bert_quant.v`, `bert_panel_loader.v`, `bert_read_row.v`, `bert_write_row.v`, the last one since replaced by `bert_row_writer.v`): 4x4 array of dot-4 processing elements, AXI burst DMA, hardware requantization; FULLY_CONNECTED, BATCH_MATMUL and head TRANSPOSE offload to the NPU |
 | mpppv | mpppv | Raised the CPU clock from 65 to 80 MHz by optimising instruction queue writes (`lB_queue.v`), load/store alignment checks (`EX_MEM_Reg.v`, `MEM.v`, `Backend_top.v`), D-cache indexing and writes (`dcache_pro.v`, `data_block32B.v`), branch redirects and return prediction (`PipelineCtrl.v`, `RAS.v`, `Register.v`, `Backend_top.v`), operand forwarding (`Exec.v`, `Backend_top.v`) and ALU subtraction (`ALU_top.v`). Implemented operator-level profiling and NPU MAC counting. Profiled four configurations of the BERT-Medium implementation on the FPGA, from the original software baseline to the fully optimised design. Analysed inference latency, operator execution time and computational workload. See the [profiling report](profiling/README.md). |
 
 ## Additional Comment
@@ -16,7 +16,7 @@
 |---|---|---|
 | FULLY_CONNECTED, BATCH_MATMUL | NPU (`Platform/hw/srcs/NPU.v`, `bert_*.v`) | Output-stationary int8 matrix engine, 4x8 processing elements with 4 MACs each (128 MACs per cycle), tiles of 64 rows x 128 columns, four requantizers. The next chunk of operands is loaded while the current one is computed, and a result row is written while the next one is requantized (`bert_row_writer.v`) |
 | FULLY_CONNECTED operand loading | NPU (`bert_packed_loader.v`) | Weights (once, in Prepare, by the CPU) and activations (per call, by the NPU's row-copy DMA) are laid out as contiguous panels (64 activation rows or 128 weight rows of 64 bytes), so a panel is read with bursts of up to 256 beats instead of one 16-beat burst per row. Q, K and V of a layer share one packed input |
-| ADD, SUB, MUL, SQUARED_DIFFERENCE | NPU (`bert_map.v`) | Element-wise engine, four bytes per cycle (four lanes, each with its own copy of the lookup tables): table lookup or 9x9 multiply, the same double-rounding requantization, long read/write bursts; also reports each row's sum |
+| ADD, SUB, MUL, SQUARED_DIFFERENCE | NPU (`bert_map.v`) | Element-wise engine, four bytes per cycle (four lanes, each with its own copy of the lookup tables): table lookup or 9x9 multiply, the same double-rounding requantization. Reading, computing and writing overlap: independent read and write controllers, results buffered in a block RAM, write bursts started as soon as enough words are ready; also reports each row's sum |
 | MEAN | CPU, using the row sums reported by the NPU | Lookup of the output value from the row sum (table built in Prepare) instead of software floating point |
 | TRANSPOSE of the attention heads, large RESHAPE copies | NPU | DMA row copy: one row is written while the next is read |
 | SOFTMAX | CPU (`Platform/sw/project/bert_ops.cc`) | Bit-exact fast path: the exponentials come from a table, each distinct value of a row is computed only once, and a row identical to an earlier one reuses its result |
@@ -45,8 +45,8 @@ Default build against `-DBERT_NO_SHORTCUTS`, run in the RV32IM emulator (`Platfo
 | NPU matrix tiles (64x128) | 837 | 505 | -40% |
 | NPU transposes | 32 | 14 | -56% |
 | NPU element-wise DMA | 10.6 MB | 7.9 MB | -25% |
-| **Board cycles** | 85.91 M | 53.14 M | -38% (1.62x) |
-| **Board time, five public cases** | 5369 ms | 3321 ms | -38% |
+| **Board cycles** | 82.18 M | 50.43 M | -39% (1.63x) |
+| **Board time, five public cases** | 5136 ms | 3151 ms | -39% |
 | Golden test | 5/5 PASS | 5/5 PASS | outputs identical |
 
 FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; in the constant layers the skipped calls return before starting the NPU.
@@ -67,12 +67,12 @@ FC (50) and BATCH_MATMUL (16) calls per inference are the same in both builds; i
 
 ### Results on the Arty A7-100T (80 MHz)
 
-Post-route timing: WNS +0.073 ns, WHS +0.017 ns, no failing endpoints. NPU utilization: 8817 LUTs, 4099 FFs, 57 RAMB18, 196 DSP48.
+Post-route timing: WNS +0.146 ns, WHS +0.013 ns, no failing endpoints. NPU utilization: 8510 LUTs, 4119 FFs, 58 RAMB18, 196 DSP48.
 
 | | Cycles per inference | Time per inference |
 |---|---|---|
 | Provided software-only reference (from the spec) | about 52.6e9 | about 810 s |
-| This design, public test cases | 5.26e7 to 5.43e7 | 0.66 to 0.68 s (3321 ms for the five) |
+| This design, public test cases | 4.99e7 to 5.16e7 | 0.62 to 0.65 s (3151 ms for the five) |
 
 All five public test cases pass. The cycle count varies slightly with the input (reuse of repeated rows in the CPU kernels).
 
@@ -90,6 +90,7 @@ Board measurements of the five public cases (total), all 5/5 PASS:
 | `fence.i` invalidates the D-cache, SOFTMAX computes each distinct value once | 65 MHz | 3990 ms |
 | CPU critical paths shortened | 75 MHz | 3512 ms |
 | Further CPU critical paths shortened, register stage in front of the NPU multipliers | 80 MHz | 3321 ms |
+| Element-wise engine pipelined (read, compute and write overlap) | 80 MHz | 3151 ms |
 
 ### D-cache and DMA
 
@@ -137,7 +138,7 @@ Changes to the CPU allowed the clock to achieve 80 MHz.
 
 - In [bert_pe.v](Platform/hw/srcs/bert_pe.v), the operands are registered once more inside the DSP blocks, because at 75 MHz the worst path ran from the operand RAMs straight into the multipliers.
 
-The same design at each clock, five public cases:
+The same design at each clock (before the element-wise engine was pipelined), five public cases:
 
 |  | 65 MHz | 75 MHz | 80 MHz |
 |---:|---:|---:|---:|
