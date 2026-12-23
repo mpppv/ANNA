@@ -103,6 +103,7 @@ Board measurements of the five public cases (total), all 5/5 PASS:
 - `-DBERT_REFERENCE_OPS` use the TFLM reference kernels for the element-wise ops (also disables the skipping).
 - `-DBERT_VERIFY_FAST` run every fast path (including the NPU's element-wise engine) next to its reference kernel and report any difference.
 - `-DBERT_NO_MAP` keep the element-wise ops on the CPU; `-DBERT_NO_PACKED` use the row-by-row operand loader.
+- `-DBERT_PROFILE` print cycles per operator type and the NPU matrix work after every test case (see the [profiling report](profiling/README.md)).
 - `-DBERT_TRACE` print one character per accelerator step (locates a hang on the board).
 
 ### Verification tools (not part of the firmware)
